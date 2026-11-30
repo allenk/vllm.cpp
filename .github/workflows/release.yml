@@ -54,7 +54,13 @@ jobs:
     needs: plan
     permissions:
       contents: read
-    runs-on: ubuntu-latest
+    # Pinned, not ubuntu-latest. In November 2026 ubuntu-latest became 26.04:
+    # glibc 2.43, and apt there pulls amd64v3 packages. On it the Nehalem tier
+    # gate below died with SIGILL (dry run 46516099007) where the same gate had
+    # passed on 24.04, and the host glibc, which this archive is linked against,
+    # would have raised the archive's floor from 2.39. The aarch64 lanes already
+    # pin 24.04.
+    runs-on: ubuntu-24.04
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
     steps:
@@ -63,7 +69,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes qemu-user
-          # libssl-dev is named here rather than inherited. The ubuntu-latest
+          # libssl-dev is named here rather than inherited. The runner
           # image happens to preinstall it, so this lane got the HuggingFace
           # fetch by accident; issue #1517 is what that accident looks like
           # when the environment does NOT carry it. CMakeLists.txt:2440-2482
@@ -284,7 +290,9 @@ jobs:
     needs: plan
     permissions:
       contents: read
-    runs-on: ubuntu-latest
+    # Pinned to 24.04 for the archive's glibc floor; see cpu_x86. cuda_x86 needs
+    # no pin: it builds inside an ubuntu24.04 container.
+    runs-on: ubuntu-24.04
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
     steps:

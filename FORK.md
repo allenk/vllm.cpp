@@ -335,4 +335,14 @@ runner DLL in a Windows zip    The Windows runner has OpenSSL 3.6.5 installed, w
                                host runtime. Smoke a Windows archive off the
                                runner, with PATH reduced to System32 and the
                                CUDA runtime.
+ubuntu-latest moves            In November 2026 ubuntu-latest became 26.04
+                               (glibc 2.43, amd64v3 packages). The x86 CPU lane's
+                               Nehalem tier gate died with SIGILL on its first
+                               run, a gate that had passed on 24.04 for
+                               v0.0.4-vk.2, and every archive built on the host
+                               rather than in a container would have raised its
+                               glibc floor from 2.39. cpu_x86 and vulkan_x86 pin
+                               ubuntu-24.04, as the aarch64 lanes already did.
+                               A lane whose host glibc ends up in the archive
+                               names its runner.
 ```
