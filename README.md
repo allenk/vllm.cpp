@@ -318,7 +318,9 @@ ahead.
 
 **Platforms.** Shipped: Windows x86_64 (CPU / Vulkan / CUDA), Linux x86_64 (glibc CPU /
 Vulkan / CUDA, musl static CPU), Linux aarch64 (glibc CPU / CUDA, which is the Jetson
-artifact, verified by running it on the board), macOS arm64 (Metal, Metal+MLX).
+artifact, verified by running it on the board). macOS arm64 (Metal, Metal+MLX) shipped through
+`0.0.4-vk.3` and is paused from the next release, because GitHub's hosted macOS runners stopped
+picking up the build jobs.
 ⚠️ **In development, not shipped: Android**, covering Vulkan,
 cooperative-matrix and ARM CPU. There is no Android artifact to download.
 

@@ -32,18 +32,6 @@
     },
     {
       "archive_format": "tar.gz",
-      "channel": "stable",
-      "id": "macos-arm64-metal",
-      "required": true
-    },
-    {
-      "archive_format": "tar.gz",
-      "channel": "preview",
-      "id": "macos-arm64-metal-mlx",
-      "required": true
-    },
-    {
-      "archive_format": "tar.gz",
       "channel": "preview",
       "id": "linux-x86_64-glibc-vulkan",
       "required": true

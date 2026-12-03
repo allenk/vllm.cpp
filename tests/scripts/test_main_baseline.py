@@ -111,14 +111,13 @@ ALL_GREEN_JOBS = [
         "cuda-arch-features",
         "cuda-fat-build",
         "device-leakage",
-        "macos-metal-mlx",
         "vulkan-spirv-freshness",
         "windows-msvc-cpu",
         "windows-msvc-vulkan",
         "sanitize-cpu (address,undefined)",
         "sanitize-cpu (thread)",
     )
-] + [job("pr-size", "skipped")]
+] + [job("pr-size", "skipped"), job("macos-metal-mlx", "skipped")]
 
 
 class VerdictTests(unittest.TestCase):
@@ -221,11 +220,12 @@ class VerdictTests(unittest.TestCase):
         # four Metal translation units at all. 13 the same day:
         # `build-test-cpu-arm64-full` joined it (#1385), the only lane that
         # executes the suite on the architecture the fleet and the release
-        # bundles ship. The literal is here so
+        # bundles ship. 12 from 2026-12-04: `macos-metal-mlx` paused, because
+        # hosted macOS runners stopped acquiring it. The literal is here so
         # that DROPPING a job cannot be spelled as an edit to one list -- the
         # equality above is satisfied by narrowing both sides together, and this
         # is not.
-        self.assertEqual(len(baseline.EXPECTED_JOBS), 13)
+        self.assertEqual(len(baseline.EXPECTED_JOBS), 12)
 
     def test_an_unfinished_job_is_pending_not_failed(self) -> None:
         """Fail-closed is right; calling it a FAILURE is a wrong label."""

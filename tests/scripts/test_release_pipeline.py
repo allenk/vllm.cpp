@@ -223,7 +223,7 @@ class ReleasePipelineContract(unittest.TestCase):
         workflow = WORKFLOW.read_text(encoding="utf-8")
         primary_jobs = (
             "cpu_x86", "cpu_arm64", "cpu_musl", "cuda_x86", "cuda_arm64",
-            "vulkan_x86", "metal_arm64", "mlx_arm64", "cpu_windows",
+            "vulkan_x86", "cpu_windows",
             "vulkan_windows", "cuda_windows",
         )
         build = self.checker.job_block(workflow, "build")
@@ -746,8 +746,6 @@ class ReleasePipelineContract(unittest.TestCase):
                 "linux-x86_64-glibc-cuda": "preview",
                 "linux-aarch64-glibc-cuda": "preview",
                 "linux-x86_64-glibc-vulkan": "preview",
-                "macos-arm64-metal": "stable",
-                "macos-arm64-metal-mlx": "preview",
                 "windows-x86_64-msvc-cpu": "preview",
                 "windows-x86_64-msvc-vulkan": "preview",
                 "windows-x86_64-msvc-cuda": "preview",
@@ -1189,7 +1187,7 @@ class ReleasePipelineContract(unittest.TestCase):
         plan_download = """          artifact-ids: ${{ needs.plan.outputs.artifact_id }}
           path: plan
           merge-multiple: true"""
-        asset_download = """          artifact-ids: ${{ needs.cpu_x86.outputs.artifact_id }},${{ needs.cpu_arm64.outputs.artifact_id }},${{ needs.cpu_musl.outputs.artifact_id }},${{ needs.cuda_x86.outputs.artifact_id }},${{ needs.cuda_arm64.outputs.artifact_id }},${{ needs.vulkan_x86.outputs.artifact_id }},${{ needs.metal_arm64.outputs.artifact_id }},${{ needs.mlx_arm64.outputs.artifact_id }},${{ needs.cpu_windows.outputs.artifact_id }},${{ needs.vulkan_windows.outputs.artifact_id }},${{ needs.cuda_windows.outputs.artifact_id }}
+        asset_download = """          artifact-ids: ${{ needs.cpu_x86.outputs.artifact_id }},${{ needs.cpu_arm64.outputs.artifact_id }},${{ needs.cpu_musl.outputs.artifact_id }},${{ needs.cuda_x86.outputs.artifact_id }},${{ needs.cuda_arm64.outputs.artifact_id }},${{ needs.vulkan_x86.outputs.artifact_id }},${{ needs.cpu_windows.outputs.artifact_id }},${{ needs.vulkan_windows.outputs.artifact_id }},${{ needs.cuda_windows.outputs.artifact_id }}
           path: release-assets
           merge-multiple: true"""
         self.assertIn(plan_download, original)
@@ -1418,8 +1416,9 @@ class ReleasePipelineContract(unittest.TestCase):
             "apk add --no-cache bash binutils build-base cmake file gcompat ninja python3 qemu-x86_64",
             workflow,
         )
+        # The MLX lane, which resolved its runtime with `d.locate_file("mlx")`,
+        # is paused since 2026-12-04; the guard against `mlx.__file__` stays.
         self.assertNotIn("mlx.__file__", workflow)
-        self.assertIn('d.locate_file("mlx")', workflow)
         musl = self.checker.job_block(workflow, "cpu_musl")
         x86 = self.checker.job_block(workflow, "cpu_x86")
         self.assertIn('scripts/install-intel-sde.sh "$RUNNER_TEMP/intel-sde"', x86)
@@ -1447,8 +1446,8 @@ class ReleasePipelineContract(unittest.TestCase):
             "global write": ("permissions:\n  contents: read", "permissions:\n  contents: write"),
             "mutable upload": ("overwrite: false", "overwrite: true"),
             "primary tuple omitted from handoff": (
-                "needs: [plan, cpu_x86, cpu_arm64, cpu_musl, cuda_x86, cuda_arm64, vulkan_x86, metal_arm64, mlx_arm64, cpu_windows, vulkan_windows, cuda_windows]",
-                "needs: [plan, cpu_x86, cpu_arm64, cpu_musl, cuda_x86, cuda_arm64, vulkan_x86, metal_arm64, mlx_arm64, cpu_windows]",
+                "needs: [plan, cpu_x86, cpu_arm64, cpu_musl, cuda_x86, cuda_arm64, vulkan_x86, cpu_windows, vulkan_windows, cuda_windows]",
+                "needs: [plan, cpu_x86, cpu_arm64, cpu_musl, cuda_x86, cuda_arm64, vulkan_x86, cpu_windows]",
             ),
             "name not SHA-bound": ("release-unverified-${{ github.sha }}", "release-unverified"),
             "name download": ("artifact-ids: ${{ needs.build.outputs.artifact_id }}", "name: release-unverified"),

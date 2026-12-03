@@ -26,8 +26,9 @@ PRIMARY_ARTIFACT_FORMATS = {
     "linux-x86_64-musl-cpu-static": "tar.gz",
     "linux-x86_64-glibc-cuda": "tar.gz",
     "linux-aarch64-glibc-cuda": "tar.gz",
-    "macos-arm64-metal": "tar.gz",
-    "macos-arm64-metal-mlx": "tar.gz",
+    # FORK: macos-arm64-metal and macos-arm64-metal-mlx are paused since
+    # 2026-12-04 (hosted macOS runners stopped acquiring jobs); see the `build`
+    # job in .github/workflows/release.yml.
     "linux-x86_64-glibc-vulkan": "tar.gz",
     "windows-x86_64-msvc-cpu": "zip",
     "windows-x86_64-msvc-vulkan": "zip",

@@ -24,9 +24,11 @@ release_index_tool = importlib.util.module_from_spec(_INDEX_SPEC)
 _INDEX_SPEC.loader.exec_module(release_index_tool)
 
 
+# metal_arm64 and mlx_arm64 left on 2026-12-04 with the paused macOS lanes; see
+# the `build` job in .github/workflows/release.yml.
 REQUIRED_RELEASE_JOBS = (
     "plan", "cpu_x86", "cpu_arm64", "cpu_musl", "cuda_x86", "cuda_arm64",
-    "vulkan_x86", "metal_arm64", "mlx_arm64", "cpu_windows",
+    "vulkan_x86", "cpu_windows",
     "vulkan_windows", "build", "verify", "attest", "publish",
 )
 ARCHIVE_FORMATS = {"tar.gz", "zip"}
@@ -54,11 +56,12 @@ def expected_names(matrix: dict[str, Any], version: str) -> tuple[set[str], set[
     ):
         raise ValueError("audit requires the exact authoritative release matrix")
     artifacts = matrix.get("artifacts")
-    # ELEVEN since this fork added windows-x86_64-msvc-cuda. The count is
-    # asserted rather than derived on purpose -- the audit exists to refuse a
-    # matrix that silently lost or gained a lane -- so it just has to be right.
-    if not isinstance(artifacts, list) or len(artifacts) != 11:
-        raise ValueError("audit requires the canonical eleven-artifact matrix")
+    # ELEVEN once this fork added windows-x86_64-msvc-cuda, NINE since the two
+    # macOS lanes were paused on 2026-12-04. The count is asserted rather than
+    # derived on purpose -- the audit exists to refuse a matrix that silently
+    # lost or gained a lane -- so it just has to be right.
+    if not isinstance(artifacts, list) or len(artifacts) != 9:
+        raise ValueError("audit requires the canonical nine-artifact matrix")
     archives: set[str] = set()
     names = {"release-index.json", "RELEASE_INDEX.md"}
     ids: set[str] = set()
@@ -78,11 +81,11 @@ def expected_names(matrix: dict[str, Any], version: str) -> tuple[set[str], set[
         ids.add(artifact_id)
         archives.add(archive)
         names.update((archive, archive + ".sha256", archive + ".provenance.json"))
-    # 35, not 32: {release-index.json, RELEASE_INDEX.md} plus THREE names per
-    # artifact (archive, .sha256, .provenance.json). This fork has eleven
-    # artifacts rather than ten, so 2 + 11*3 = 35.
-    if len(names) != 35:
-        raise ValueError("audited release must have exactly 35 canonical assets")
+    # {release-index.json, RELEASE_INDEX.md} plus THREE names per artifact
+    # (archive, .sha256, .provenance.json). Eleven artifacts gave 35; with the
+    # macOS lanes paused there are nine, so 2 + 9*3 = 29.
+    if len(names) != 29:
+        raise ValueError("audited release must have exactly 29 canonical assets")
     return names, archives
 
 
@@ -268,8 +271,8 @@ def validate_remote_release(
             raise ValueError(f"required release job {required} did not succeed exactly once")
 
     asset_rows = release.get("assets")
-    if not isinstance(asset_rows, list) or len(asset_rows) != 35:
-        raise ValueError("GitHub release must report exactly 35 assets")
+    if not isinstance(asset_rows, list) or len(asset_rows) != 29:
+        raise ValueError("GitHub release must report exactly 29 assets")
     by_name: dict[str, dict[str, Any]] = {}
     for row in asset_rows:
         name = row.get("name") if isinstance(row, dict) else None

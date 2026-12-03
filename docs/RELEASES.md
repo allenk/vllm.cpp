@@ -19,8 +19,12 @@ the protected `release` environment must approve publication.
 | `linux-x86_64-glibc-cuda` | preview | One x86-64 binary containing all ten supported SMs and six exact-SM Triton AOT trees |
 | `linux-aarch64-glibc-cuda` | preview | The same complete CUDA architecture inventory for the arm64 host ABI |
 | `linux-x86_64-glibc-vulkan` | preview | Vulkan bundle; the loader, ICD, and device driver remain host dependencies |
-| `macos-arm64-metal` | stable | Native Apple Silicon Metal bundle; system frameworks remain host dependencies |
-| `macos-arm64-metal-mlx` | preview | Metal plus the exact redistributable MLX dylib/metallib and license |
+
+The macOS arm64 archives, `macos-arm64-metal` (stable) and
+`macos-arm64-metal-mlx` (preview), shipped through `v0.0.4-vk.3` and are paused
+from the next release. GitHub's hosted macOS arm64 runners stopped picking up
+the build jobs, and a release cannot publish while one of its lanes waits for a
+runner. The releases that already carry them keep their macOS downloads.
 
 The CUDA fat archives contain `sm_80`, `sm_86`, `sm_87`, `sm_89`, `sm_90a`,
 `sm_100a`, `sm_103a`, `sm_110`, `sm_120a`, and `sm_121a`. NVIDIA's kernel and

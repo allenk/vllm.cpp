@@ -507,8 +507,8 @@ def validate(text: str) -> list[str]:
         "cuda_x86",
         "cuda_arm64",
         "vulkan_x86",
-        "metal_arm64",
-        "mlx_arm64",
+        # metal_arm64 and mlx_arm64 are paused since 2026-12-04; see the
+        # `build` job in .github/workflows/release.yml.
         "cpu_windows",
         "vulkan_windows",
         "cuda_windows",
@@ -520,8 +520,6 @@ def validate(text: str) -> list[str]:
         ("build-release-cuda-x86", "linux-x86_64-glibc-cuda", "tar.gz"),
         ("build-release-cuda-arm64", "linux-aarch64-glibc-cuda", "tar.gz"),
         ("build-release-vulkan-x86", "linux-x86_64-glibc-vulkan", "tar.gz"),
-        ("build-release-metal-arm64", "macos-arm64-metal", "tar.gz"),
-        ("build-release-mlx-arm64", "macos-arm64-metal-mlx", "tar.gz"),
         ("build-release-windows-cpu", "windows-x86_64-msvc-cpu", "zip"),
         ("build-release-windows-vulkan", "windows-x86_64-msvc-vulkan", "zip"),
         ("build-release-windows-cuda", "windows-x86_64-msvc-cuda", "zip"),

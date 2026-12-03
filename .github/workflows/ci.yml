@@ -1735,6 +1735,17 @@ jobs:
           VT_POOL_BYPASS: "1"
         run: ctest --test-dir build-sanitize --output-on-failure
   macos-metal-mlx:
+    # PAUSED SINCE 2026-12-04, and so are the two macOS release lanes. The
+    # hosted macOS arm64 pool stopped acquiring this job: push run 47005370188
+    # was cancelled twice with "The job was not acquired by Runner of type
+    # hosted even after multiple attempts", and the scheduled runs of 2026-12-01
+    # and 2026-12-02 ended the same way. A job that never starts says nothing
+    # about the code, yet it reds `baseline-summary`, so the lane is off (the
+    # leading `false &&` below) and out of that job's `needs:` and
+    # `EXPECTED_JOBS` in scripts/main-baseline.py. Restoring it means undoing
+    # those three edits. While it is paused nothing compiles the Metal
+    # translation units, which is the exposure window described next.
+    #
     # THE ONLY BUILD OF THE FOUR METAL TRANSLATION UNITS OUTSIDE A RELEASE
     # (GATE-METAL-MLX-COMPILE wave 2, issue #1765), and since #1692 the only
     # EXECUTION of the Metal/MLX op-provider routing outside one either.
@@ -1808,7 +1819,7 @@ jobs:
     # already excluded: a job whose `if:` never names `closed` cannot be
     # shown to execute no gate on a closed pull request (#822, #874), and
     # the proof is the shape rather than the reasoning.
-    if: github.event.action != 'closed' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    if: false && github.event.action != 'closed' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     permissions:
       contents: read
     runs-on: macos-15
@@ -2044,7 +2055,6 @@ jobs:
       - build-test-cpu
       - build-test-cpu-arm64
       - build-test-cpu-arm64-full
-      - macos-metal-mlx
       - sanitize-cpu
     permissions:
       contents: read

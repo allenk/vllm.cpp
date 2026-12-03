@@ -325,79 +325,6 @@ jobs:
           if-no-files-found: error
           overwrite: false
           retention-days: 7
-  metal_arm64:
-    needs: plan
-    permissions:
-      contents: read
-    runs-on: macos-15
-    outputs:
-      artifact_id: ${{ steps.upload.outputs.artifact-id }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build, execute, package, and validate native Metal bundle
-        env:
-          EVIDENCE_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          SOURCE_SHA: ${{ github.sha }}
-          VERSION: ${{ needs.plan.outputs.version }}
-        run: |
-          SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)
-          export SOURCE_DATE_EPOCH
-          scripts/build-macos-release.sh \
-            macos-arm64-metal stable build-release-metal-arm64
-      - name: Upload exact validated Metal asset triplet
-        id: upload
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-macos-arm64-metal-${{ github.sha }}
-          path: |
-            build-release-metal-arm64/release/vllm.cpp-${{ needs.plan.outputs.version }}-macos-arm64-metal.tar.gz
-            build-release-metal-arm64/release/vllm.cpp-${{ needs.plan.outputs.version }}-macos-arm64-metal.tar.gz.sha256
-            build-release-metal-arm64/release/vllm.cpp-${{ needs.plan.outputs.version }}-macos-arm64-metal.tar.gz.provenance.json
-          if-no-files-found: error
-          overwrite: false
-          retention-days: 7
-  mlx_arm64:
-    needs: plan
-    permissions:
-      contents: read
-    runs-on: macos-15
-    outputs:
-      artifact_id: ${{ steps.upload.outputs.artifact-id }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.13'
-      - name: Install the exact redistributable MLX runtime
-        run: python3 -m pip install --disable-pip-version-check 'mlx==0.32.0'
-      - name: Build, execute, package, and validate MLX preview
-        env:
-          EVIDENCE_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          SOURCE_SHA: ${{ github.sha }}
-          VERSION: ${{ needs.plan.outputs.version }}
-        run: |
-          SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)
-          export SOURCE_DATE_EPOCH
-          mlx_root=$(python3 -c 'import importlib.metadata as m; d=m.distribution("mlx"); print(d.locate_file("mlx"))')
-          mlx_license=$(python3 -c 'import importlib.metadata as m; d=m.distribution("mlx"); print(next(str(d.locate_file(f)) for f in d.files if f.name.lower() in {"license", "license.txt"}))')
-          test -f "$mlx_root/lib/libmlx.dylib"
-          test -f "$mlx_root/lib/mlx.metallib" -o -f "$mlx_root/mlx.metallib"
-          test -f "$mlx_license"
-          scripts/build-macos-release.sh \
-            macos-arm64-metal-mlx preview build-release-mlx-arm64 \
-            "$mlx_root" 0.32.0 "$mlx_license"
-      - name: Upload exact validated MLX asset triplet
-        id: upload
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-macos-arm64-metal-mlx-${{ github.sha }}
-          path: |
-            build-release-mlx-arm64/release/vllm.cpp-${{ needs.plan.outputs.version }}-macos-arm64-metal-mlx.tar.gz
-            build-release-mlx-arm64/release/vllm.cpp-${{ needs.plan.outputs.version }}-macos-arm64-metal-mlx.tar.gz.sha256
-            build-release-mlx-arm64/release/vllm.cpp-${{ needs.plan.outputs.version }}-macos-arm64-metal-mlx.tar.gz.provenance.json
-          if-no-files-found: error
-          overwrite: false
-          retention-days: 7
   cpu_windows:
     needs: plan
     permissions:
@@ -733,7 +660,13 @@ jobs:
           overwrite: false
           retention-days: 7
   build:
-    needs: [plan, cpu_x86, cpu_arm64, cpu_musl, cuda_x86, cuda_arm64, vulkan_x86, metal_arm64, mlx_arm64, cpu_windows, vulkan_windows, cuda_windows]
+    # The macOS lanes `metal_arm64` and `mlx_arm64` are paused since 2026-12-04.
+    # Hosted macOS arm64 runners stopped acquiring jobs (ci run 47005370188 was
+    # cancelled twice for it), and every lane listed below blocks the handoff,
+    # so one runner that never starts would hold the whole release. The two jobs,
+    # their release/release-matrix.json entries and their rows in the release
+    # checkers left in one commit; reverting that commit restores them.
+    needs: [plan, cpu_x86, cpu_arm64, cpu_musl, cuda_x86, cuda_arm64, vulkan_x86, cpu_windows, vulkan_windows, cuda_windows]
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -751,7 +684,7 @@ jobs:
       - name: Download exact validated CPU artifacts by immutable IDs
         uses: actions/download-artifact@v4
         with:
-          artifact-ids: ${{ needs.cpu_x86.outputs.artifact_id }},${{ needs.cpu_arm64.outputs.artifact_id }},${{ needs.cpu_musl.outputs.artifact_id }},${{ needs.cuda_x86.outputs.artifact_id }},${{ needs.cuda_arm64.outputs.artifact_id }},${{ needs.vulkan_x86.outputs.artifact_id }},${{ needs.metal_arm64.outputs.artifact_id }},${{ needs.mlx_arm64.outputs.artifact_id }},${{ needs.cpu_windows.outputs.artifact_id }},${{ needs.vulkan_windows.outputs.artifact_id }},${{ needs.cuda_windows.outputs.artifact_id }}
+          artifact-ids: ${{ needs.cpu_x86.outputs.artifact_id }},${{ needs.cpu_arm64.outputs.artifact_id }},${{ needs.cpu_musl.outputs.artifact_id }},${{ needs.cuda_x86.outputs.artifact_id }},${{ needs.cuda_arm64.outputs.artifact_id }},${{ needs.vulkan_x86.outputs.artifact_id }},${{ needs.cpu_windows.outputs.artifact_id }},${{ needs.vulkan_windows.outputs.artifact_id }},${{ needs.cuda_windows.outputs.artifact_id }}
           path: release-assets
           merge-multiple: true
       - name: Produce the byte-bound release handoff
