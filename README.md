@@ -52,6 +52,34 @@ excluded because CCCL's tcgen05 PTX headers expand to an empty asm operand under
 and `/Zc:preprocessor` does not fix it (measured, not assumed). Upstream's own tree already
 carries the Windows CPU and Vulkan lanes.
 
+**Flint on CUDA in `0.0.4-vk.3`.** RecursiveSI's Flint (`FlintForCausalLM`, a 40B MoE with about
+2.5B parameters active per token) serves on CUDA from its official NVFP4 GGUF,
+`RecursiveSI/flint-nvfp4-gguf` (`flint-nvfp4.gguf`). Upstream's Flint runs on CPU and Tenstorrent
+and refuses every other device by name (upstream `main` of 2026-11-30). Here the NVFP4 weights stay
+packed (W4A16 Marlin) on the paged engine, so requests are batched, and decode replays a CUDA graph.
+The kernels around the GEMMs follow vLLM's Flint numerics: q/k RMSNorm with the RoPE in f32, the
+learned per-head attention sink inside FlashAttention-2, the sigmoid top-6 router, and the fused
+add + RMSNorm. The shared expert runs on a second CUDA stream beside the routed experts, as vLLM does.
+
+On one RTX PRO 6000 Blackwell (sm_120), against vLLM nightly on the same file, teacher-forced over
+3,724 tokens, the mean NLL is 2.628 for both. Greedy 24-token chains are not token-exact: 3 of 8
+prompts match vLLM, while vLLM matches llama.cpp on 5 of 8, because the router picks 6 of 256
+experts and meets many near-ties. Speed, measured 2026-10-28 in one window with a native Windows
+build of the branch merged into this release, against vLLM nightly in WSL2:
+
+```
+                          vllm.cpp (Windows)   vLLM nightly (WSL2)
+decode c=1                252 to 276           251 to 256 tok/s
+decode c=16, aggregate    2,019 to 2,077       2,044
+```
+
+To serve it: `vllm-server --model flint-nvfp4.gguf --device cuda --tool-call-parser glm47
+--reasoning-parser think_auto`. The chat template, the stop tokens and the sampling defaults are read
+from the GGUF. `tool_choice` set to `required` or to a named function is constrained to one valid
+GLM-format call. Only the NVFP4 file has run on CUDA, not the K-quant files, and no GPU other than
+sm_120 has run it. Every layer keeps a full-length KV cache, the sliding-window layers included, where
+vLLM gives those layers their own smaller group, so a long context takes more memory here.
+
 **Qwen3.6-35B-A3B-FP8 in `0.0.4-vk.2`.** Qwen's own FP8 release of Qwen3.6-35B-A3B
 (`Qwen/Qwen3.6-35B-A3B-FP8`, 128x128 block-FP8 weights) loads and serves on CUDA. `0.0.4-vk.1`
 refused it at load, as upstream does: the MoE loader read only per-tensor FP8 scales, and this
