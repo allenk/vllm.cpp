@@ -78,8 +78,7 @@ class ShippedFilesTests(unittest.TestCase):
                 # already here, as they already were in EXEMPT_LANES.
                 "cuda_windows",
                 "cuda_x86",
-                "metal_arm64",
-                "mlx_arm64",
+                # metal_arm64 and mlx_arm64 are paused since 2026-12-04.
                 "vulkan_windows",
                 "vulkan_x86",
             ],

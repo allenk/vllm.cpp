@@ -665,7 +665,7 @@ jobs:
     # cancelled twice for it), and every lane listed below blocks the handoff,
     # so one runner that never starts would hold the whole release. The two jobs,
     # their release/release-matrix.json entries and their rows in the release
-    # checkers left in one commit; reverting that commit restores them.
+    # checkers left together; reverting the pause commits restores them.
     needs: [plan, cpu_x86, cpu_arm64, cpu_musl, cuda_x86, cuda_arm64, vulkan_x86, cpu_windows, vulkan_windows, cuda_windows]
     permissions:
       contents: read

@@ -70,14 +70,11 @@ EXEMPT_LANES = {
         "literal-static archive. The binary REFUSES org/repo with a message "
         "naming the build options, which is the documented disposition"
     ),
-    "metal_arm64": (
-        "macOS, and no apt. The lane needs an OPENSSL_ROOT_DIR hint for Homebrew's "
-        "keg-only openssl, and is recorded UNRESOLVED under `## Owed` in "
-        ".agents/specs/hf-model-download.md"
-    ),
-    "mlx_arm64": (
-        "macOS. Same lane and the same recorded debt as metal_arm64"
-    ),
+    # metal_arm64 and mlx_arm64 were exempt here (macOS, no apt; the
+    # OPENSSL_ROOT_DIR debt for Homebrew's keg-only openssl stays recorded
+    # UNRESOLVED under `## Owed` in .agents/specs/hf-model-download.md). Both
+    # lanes are paused since 2026-12-04, see the `build` job in
+    # .github/workflows/release.yml, and their exemptions return with them.
     "cpu_windows": (
         "Windows MSVC, and no apt. cpp-httplib has no Schannel backend, and the "
         "OpenSSL on the runner is a pair of DLLs the archive cannot carry, so "
