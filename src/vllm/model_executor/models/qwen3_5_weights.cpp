@@ -1014,6 +1014,40 @@ void LoadMoeExpertsFp8BlockInto(const TensorResolver& get,
   }
 }
 
+// The stream arm of the loader above (T-65): the same tensors in the same order
+// under the same checks, with each packed weight's bytes left in the checkpoint
+// and its tensor returned for a file-to-device copy.
+std::vector<Qwen3_5MoeWeights::ExpertPackedSource> DescribeMoeExpertsFp8BlockInto(
+    const TensorResolver& get, const std::string& mlp, int64_t num_experts,
+    const Qwen3_5MoeTowerDtypes& tower, MoeBlockWeights& m) {
+  RequireFp8BlockGeometry(tower, mlp + "experts");
+  const int64_t bn = tower.fp8_block_n;
+  const int64_t bk = tower.fp8_block_k;
+  const size_t n = static_cast<size_t>(num_experts);
+  m.expert_gate_fp8_block.reserve(n);
+  m.expert_up_fp8_block.reserve(n);
+  m.expert_down_fp8_block.reserve(n);
+  std::vector<const StTensor*> src(3 * n, nullptr);
+  for (size_t e = 0; e < n; ++e) {
+    const std::string ex = mlp + "experts." + std::to_string(e) + ".";
+    m.expert_gate_fp8_block.push_back(
+        dense_loaders::LoadFp8BlockMeta(get, ex + "gate_proj", bn, bk, &src[3 * e]));
+    m.expert_up_fp8_block.push_back(
+        dense_loaders::LoadFp8BlockMeta(get, ex + "up_proj", bn, bk, &src[3 * e + 1]));
+    m.expert_down_fp8_block.push_back(
+        dense_loaders::LoadFp8BlockMeta(get, ex + "down_proj", bn, bk, &src[3 * e + 2]));
+  }
+  // Addresses taken once every vector is complete.
+  std::vector<Qwen3_5MoeWeights::ExpertPackedSource> out;
+  out.reserve(3 * n);
+  for (size_t e = 0; e < n; ++e) {
+    out.push_back({&m.expert_gate_fp8_block[e], src[3 * e]});
+    out.push_back({&m.expert_up_fp8_block[e], src[3 * e + 1]});
+    out.push_back({&m.expert_down_fp8_block[e], src[3 * e + 2]});
+  }
+  return out;
+}
+
 // The 3-D STACKED, UNQUANTIZED (bf16) routed-expert arm (issue #740) — the
 // layout every PUBLISHED Qwen3.5-family MoE repo ships, as opposed to the
 // per-expert NVFP4 requant `LoadMoeExpertsInto` above reads.
@@ -2062,6 +2096,21 @@ Qwen3_5MoeWeights LoadQwen3_5Moe(
       LoadRoutedExpertsInto(g, mlp, num_experts, expert_layout, hidden, tower,
                             moe);
     };
+    if (expert_layout == MoeExpertLayout::kPerExpertFp8Block) {
+      w.describe_layer_experts = [where, shards_owner, num_experts, backbone,
+                                  tower](int64_t layer, MoeBlockWeights& moe) {
+        const TensorResolver g =
+            [where](const std::string& name) -> const StTensor& {
+          auto it = where->find(name);
+          VT_CHECK(it != where->end(),
+                   "qwen3_5 weights: tensor not found: " + name);
+          return it->second->Get(name);
+        };
+        const std::string mlp =
+            backbone + "layers." + std::to_string(layer) + ".mlp.";
+        return DescribeMoeExpertsFp8BlockInto(g, mlp, num_experts, tower, moe);
+      };
+    }
   }
   return w;
 }

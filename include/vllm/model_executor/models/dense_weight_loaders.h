@@ -205,9 +205,18 @@ inline float ReadF32Scalar(const TensorResolver& get, const std::string& name) {
 // The shape check is upstream's own: the allocation at `fp8_utils.py:1283-1296`
 // uses `cdiv` on BOTH axes and `parameter.py:95-98` then asserts the loaded
 // tensor matches it exactly. A short final block is legal and must work.
-inline Fp8BlockWeight LoadFp8BlockRaw(const TensorResolver& get,
-                                      const std::string& proj, int64_t block_n,
-                                      int64_t block_k) {
+//
+// LoadFp8BlockMeta is everything below except the copy of the packed bytes: the
+// checks, the geometry and the f32 scale grid. It leaves `packed` shape-only,
+// with no host bytes, and hands back the checkpoint tensor that holds them
+// through `packed_src`, for a caller that moves those bytes itself (straight
+// from the file to the device: the routed-expert stream in qwen3_5.cpp). Such
+// a weight must get its `d_packed` before anything reads it;
+// ResidentFp8BlockPacked refuses it otherwise, because it has no bytes to stage.
+inline Fp8BlockWeight LoadFp8BlockMeta(const TensorResolver& get,
+                                       const std::string& proj, int64_t block_n,
+                                       int64_t block_k,
+                                       const StTensor** packed_src) {
   VT_CHECK(block_n > 0 && block_k > 0,
            "dense loader: '" + proj +
                "' block-wise FP8 needs positive block dimensions, got [" +
@@ -270,12 +279,26 @@ inline Fp8BlockWeight LoadFp8BlockRaw(const TensorResolver& get,
   }
   MaybeReleaseSourcePages(s.data, s.nbytes);
 
-  r.packed = MakeOwned(vt::DType::kI8, {r.n, r.k});
-  VT_CHECK(w.nbytes == r.packed.bytes.size(),
+  VT_CHECK(w.nbytes == static_cast<size_t>(r.n) * static_cast<size_t>(r.k),
            "dense loader: '" + proj +
                ".weight' block-wise FP8 byte-size mismatch");
-  std::memcpy(r.packed.bytes.data(), w.data, w.nbytes);
-  MaybeReleaseSourcePages(w.data, w.nbytes);
+  r.packed.dtype = vt::DType::kI8;
+  r.packed.rank = 2;
+  r.packed.shape[0] = r.n;
+  r.packed.shape[1] = r.k;
+  r.packed.host_released = true;
+  *packed_src = &w;
+  return r;
+}
+
+inline Fp8BlockWeight LoadFp8BlockRaw(const TensorResolver& get,
+                                      const std::string& proj, int64_t block_n,
+                                      int64_t block_k) {
+  const StTensor* w = nullptr;
+  Fp8BlockWeight r = LoadFp8BlockMeta(get, proj, block_n, block_k, &w);
+  r.packed = MakeOwned(vt::DType::kI8, {r.n, r.k});
+  std::memcpy(r.packed.bytes.data(), w->data, w->nbytes);
+  MaybeReleaseSourcePages(w->data, w->nbytes);
   return r;
 }
 

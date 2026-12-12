@@ -24,6 +24,8 @@
 
 #include "vllm/model_executor/model_loader/read_only_file_mapping.h"
 #include "vllm/model_executor/model_loader/safetensors_reader.h"
+#include "vllm/model_executor/model_loader/device_stream_upload.h"
+#include "vt/backend.h"
 #include "vllm/support/platform_compat.h"
 
 namespace {
@@ -84,6 +86,7 @@ class TempFile {
     std::filesystem::remove(native_path_, ignored);
   }
   const std::string& path() const { return path_; }
+  const std::filesystem::path& native_path() const { return native_path_; }
 
  private:
   std::filesystem::path native_path_;
@@ -754,3 +757,118 @@ TEST_CASE("safetensors: interior-page release never drops a neighbor's bytes") {
   CHECK(rss_both - rss_after >= b_kb / 2);   // a's interior dropped
 }
 #endif
+
+// ---- T-65: positional reads and the file-to-device stream ------------------
+
+namespace {
+
+// Deterministic, position-dependent bytes, so a range read from the wrong
+// offset cannot match by accident.
+std::string PatternBytes(size_t n, uint32_t seed) {
+  std::string s(n, '\0');
+  uint32_t x = seed * 2654435761u + 1u;
+  for (size_t i = 0; i < n; ++i) {
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    s[i] = static_cast<char>(x & 0xff);
+  }
+  return s;
+}
+
+}  // namespace
+
+TEST_CASE("safetensors: file_offset locates the tensor for a positional read") {
+  TempFile f(MakeSafetensors(kValidHeader, ValidData()));
+  vllm::SafetensorsFile st = vllm::SafetensorsFile::Open(f.path());
+  const vllm::StTensor& b = st.Get("b");
+  REQUIRE(b.mapping != nullptr);
+  CHECK(b.mapping->data() + b.file_offset == b.data);
+  const auto reader = b.mapping->OpenReader();
+  std::vector<uint8_t> got(b.nbytes, 0);
+  reader.ReadAt(b.file_offset, got.data(), got.size());
+  CHECK(std::memcmp(got.data(), b.data, b.nbytes) == 0);
+}
+
+TEST_CASE("read-only mapping: a reader refuses a range past the end of the file") {
+  TempFile f(PatternBytes(4096, 7));
+  const auto mapping = vllm::detail::ReadOnlyFileMapping::Open(
+      f.native_path());
+  const auto reader = mapping->OpenReader();
+  std::vector<uint8_t> buf(4096, 0);
+  reader.ReadAt(0, buf.data(), 4096);
+  CHECK(std::memcmp(buf.data(), mapping->data(), 4096) == 0);
+  CHECK_THROWS_AS(reader.ReadAt(4000, buf.data(), 97), std::runtime_error);
+  CHECK_THROWS_AS(reader.ReadAt(5000, buf.data(), 1), std::runtime_error);
+}
+
+TEST_CASE("device stream: every piece lands once, whatever the order, gaps and splits") {
+  // Two files, so spans never join across files; 1 MiB chunks (the floor), so
+  // the 2.5 MiB piece is split, the small neighbours join one read across a
+  // gap, and the far one starts a read of its own.
+  const size_t mib = 1u << 20;
+  const std::string a_bytes = PatternBytes(5 * mib + 123, 1);
+  const std::string b_bytes = PatternBytes(3 * mib + 7, 2);
+  TempFile fa(a_bytes);
+  TempFile fb(b_bytes);
+  const auto ma = vllm::detail::ReadOnlyFileMapping::Open(fa.native_path());
+  const auto mb = vllm::detail::ReadOnlyFileMapping::Open(fb.native_path());
+
+  struct Want {
+    std::shared_ptr<const vllm::detail::ReadOnlyFileMapping> file;
+    const std::string* bytes;
+    uint64_t offset;
+    size_t n;
+  };
+  const std::vector<Want> wants = {
+      {ma, &a_bytes, 4 * mib + 100, 1000},       // far: its own read
+      {ma, &a_bytes, 0, 300},                    // joins the next across a gap
+      {ma, &a_bytes, 700, 4096},
+      {mb, &b_bytes, 17, 2 * mib + mib / 2},     // larger than a chunk: split
+      {ma, &a_bytes, 1 * mib, 0},                // empty piece: nothing to do
+      {mb, &b_bytes, 3 * mib, 7},                // the file's last bytes
+      {ma, &a_bytes, 2 * mib + 5, mib - 5},      // exactly fills to 3 MiB
+  };
+  std::vector<std::vector<uint8_t>> dst;
+  std::vector<vllm::DeviceStreamPiece> pieces;
+  for (const Want& w : wants) {
+    dst.emplace_back(w.n + 16, 0xEE);  // sentinel tail
+    pieces.push_back({w.file, w.offset, w.n, dst.back().data()});
+  }
+  vt::Backend& cpu = vt::GetBackend(vt::DeviceType::kCPU);
+  vt::Queue q = cpu.CreateQueue();
+  vllm::DeviceStreamOptions opt;
+  opt.threads = 3;
+  opt.chunk_bytes = mib;
+  opt.staging_buffers = 4;
+  const vllm::DeviceStreamStats st = vllm::StreamFileRangesToDevice(cpu, q, pieces, opt);
+
+  uint64_t want_bytes = 0;
+  for (size_t i = 0; i < wants.size(); ++i) {
+    const Want& w = wants[i];
+    want_bytes += w.n;
+    CAPTURE(i);
+    CHECK(std::memcmp(dst[i].data(), w.bytes->data() + w.offset, w.n) == 0);
+    bool tail_ok = true;
+    for (size_t k = w.n; k < dst[i].size(); ++k) tail_ok = tail_ok && dst[i][k] == 0xEE;
+    CHECK(tail_ok);
+  }
+  CHECK(st.piece_bytes == want_bytes);
+  // a: {0..300, 700..4796} one read, {2M+5 .. 3M} one, {4M+100 ..} one;
+  // b: the 2.5 MiB piece in three reads (1 + 1 + 0.5 MiB; the last cannot
+  // take the far tail), the tail its own.
+  CHECK(st.reads == 7);
+  CHECK(st.read_bytes >= st.piece_bytes);
+}
+
+TEST_CASE("device stream: a read error surfaces as an exception") {
+  const std::string bytes = PatternBytes(64 * 1024, 3);
+  TempFile f(bytes);
+  const auto m = vllm::detail::ReadOnlyFileMapping::Open(f.native_path());
+  std::vector<uint8_t> dst(4096, 0);
+  std::vector<vllm::DeviceStreamPiece> pieces = {{m, 64 * 1024 - 100, 4096, dst.data()}};
+  vt::Backend& cpu = vt::GetBackend(vt::DeviceType::kCPU);
+  vt::Queue q = cpu.CreateQueue();
+  CHECK_THROWS_AS(vllm::StreamFileRangesToDevice(cpu, q, pieces, vllm::DeviceStreamOptions{}),
+                  std::runtime_error);
+}

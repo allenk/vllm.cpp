@@ -1164,6 +1164,23 @@ struct Qwen3_5MoeWeights {
   // is a logically const residency op, like the lazy device-upload handles above.
   mutable std::function<void(int64_t /*layer*/, MoeBlockWeights& /*moe*/)>
       load_layer_experts;
+
+  // The block-FP8 routed experts' file-to-device stream (T-65). Set beside
+  // `load_layer_experts`, and only when the checkpoint's experts are per-expert
+  // block FP8 (`Qwen/Qwen3.6-35B-A3B-FP8`). Fills one layer's expert vectors
+  // with everything but the packed weight bytes (geometry and f32 scale grids,
+  // through LoadFp8BlockMeta) and returns, per weight, the checkpoint tensor
+  // that holds those bytes. PrepareMarlinResident then reads them from the
+  // files straight into device memory, so the ~30 GiB of routed experts never
+  // becomes a host copy. Valid only while `load_layer_experts` is (the same
+  // shard keepalive); both are reset together.
+  struct ExpertPackedSource {
+    const Fp8BlockWeight* weight = nullptr;
+    const StTensor* tensor = nullptr;
+  };
+  mutable std::function<std::vector<ExpertPackedSource>(int64_t /*layer*/,
+                                                        MoeBlockWeights& /*moe*/)>
+      describe_layer_experts;
 };
 
 // Resolves a tensor name to its StTensor (across shards). Throws if absent.

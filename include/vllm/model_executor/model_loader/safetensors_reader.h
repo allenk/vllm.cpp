@@ -28,8 +28,11 @@ struct StTensor {
   // mapping outlives `SafetensorsFile` itself and the borrowed weight can be
   // read at device-upload time — which is what lets the upload copy straight
   // from the file mapping and skip the intermediate owned host buffer. Null
-  // only for a default-constructed StTensor (tests).
-  std::shared_ptr<const void> mapping;
+  // only for a default-constructed StTensor (tests). Typed, so a loader can
+  // also READ the file through it (ReadOnlyFileMapping::OpenReader) at
+  // `file_offset`, where `data` starts within the file.
+  std::shared_ptr<const detail::ReadOnlyFileMapping> mapping;
+  uint64_t file_offset = 0;
 };
 
 // One .safetensors file, mmap'd read-only. All header metadata is treated as

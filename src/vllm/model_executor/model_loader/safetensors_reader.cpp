@@ -64,7 +64,6 @@ SafetensorsFile SafetensorsFile::Open(const std::string& path) {
   }
   const size_t file_size = f.map_->size();
   if (file_size < 8) Fail(path, "file shorter than the 8-byte header prefix");
-  const std::shared_ptr<const void> keep_alive = f.map_;
   const uint8_t* bytes = f.map_->data();
 
   // u64 little-endian header length, assembled byte-wise for portability.
@@ -151,7 +150,8 @@ SafetensorsFile SafetensorsFile::Open(const std::string& path) {
 
       t.nbytes = static_cast<size_t>(end - begin);
       t.data = data_base + begin;
-      t.mapping = keep_alive;
+      t.mapping = f.map_;
+      t.file_offset = static_cast<uint64_t>(data_base - bytes) + begin;
 
       // numel * dtype_size, division-checked before each multiply so a huge
       // declared shape throws instead of wrapping (untrusted metadata).

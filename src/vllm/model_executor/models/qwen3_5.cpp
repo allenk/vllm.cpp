@@ -41,6 +41,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cerrno>
@@ -60,6 +61,7 @@
 #include "vllm/model_executor/models/dense_fp8_gemm.h"   // dense_fp8:: FP8 W8A8 seam (#940)
 #include "vllm/model_executor/models/dense_nvfp4_gemm.h"  // dense_nvfp4::MarlinDenseEnabled
 #include "vllm/model_executor/model_loader/nvfp4_dequant.h"
+#include "vllm/model_executor/model_loader/device_stream_upload.h"  // T-65 expert stream
 #include "vt/backend.h"
 #include "vt/breakable_graph.h"  // ENG-CUDAGRAPH-BREAK W4: the shared capture seam
 #include "vt/persistent_step_input.h"  // ENG-CUDAGRAPH-BREAK W4: the persistent step inputs
@@ -7420,6 +7422,91 @@ SharedExpertTerms SharedExpertFp8BlockGrouped(Dev d, const MoeBlockWeights& w,
   return {std::move(sd), std::move(gl)};
 }
 
+// The grouped block-FP8 block's per-layer resident pointer tables, built once:
+// by the first forward that reaches the layer, or at prepare time once the
+// routed experts have been streamed from the checkpoint (PrepareMarlinResident).
+// The tables point at each weight's device bytes and scale grid wherever those
+// came from, so both routes build the same tables over the same bytes.
+void BuildMoeFp8BlockResident(Dev d, const MoeBlockWeights& w, const HfConfig& cfg) {
+  MoeFp8BlockResident& mr = MoeFp8BlockResidentFor(&w);
+  if (mr.ready) return;
+  const int64_t H = cfg.hidden_size;
+  const int64_t E = cfg.num_experts;
+  const int64_t I = cfg.moe_intermediate_size;
+  VT_CHECK(static_cast<int64_t>(w.expert_gate_fp8_block.size()) == E &&
+               static_cast<int64_t>(w.expert_up_fp8_block.size()) == E &&
+               static_cast<int64_t>(w.expert_down_fp8_block.size()) == E,
+           "grouped block-FP8 MoE: the layer carries " +
+               std::to_string(w.expert_gate_fp8_block.size()) + " gate, " +
+               std::to_string(w.expert_up_fp8_block.size()) + " up and " +
+               std::to_string(w.expert_down_fp8_block.size()) + " down experts where "
+               "the config declares num_experts=" + std::to_string(E));
+  const Fp8BlockWeight& g0 = w.expert_gate_fp8_block.front();
+  const Fp8BlockWeight& d0 = w.expert_down_fp8_block.front();
+  std::vector<int64_t> gw(static_cast<size_t>(E)), gs(static_cast<size_t>(E)),
+      uw(static_cast<size_t>(E)), us(static_cast<size_t>(E)), dw(static_cast<size_t>(E)),
+      ds(static_cast<size_t>(E));
+  for (int64_t e = 0; e < E; ++e) {
+    const size_t se = static_cast<size_t>(e);
+    const Fp8BlockWeight& g = w.expert_gate_fp8_block[se];
+    const Fp8BlockWeight& u = w.expert_up_fp8_block[se];
+    const Fp8BlockWeight& dn = w.expert_down_fp8_block[se];
+    // One block geometry per projection is what the kernel is told; the
+    // loader reads it from the single quantization_config, so a mismatch
+    // here means a weight reached this block by another route.
+    VT_CHECK(g.n == I && g.k == H && u.n == I && u.k == H && dn.n == H && dn.k == I &&
+                 g.block_n == g0.block_n && g.block_k == g0.block_k &&
+                 u.block_n == g0.block_n && u.block_k == g0.block_k &&
+                 dn.block_n == d0.block_n && dn.block_k == d0.block_k,
+             "grouped block-FP8 MoE: expert " + std::to_string(e) +
+                 " does not have the layer's shapes ([I,H] gate/up, [H,I] down) and "
+                 "block geometry");
+    gw[se] = reinterpret_cast<int64_t>(dense_fp8_block::ResidentFp8BlockPacked(d, g).data);
+    gs[se] = reinterpret_cast<int64_t>(dense_fp8_block::ResidentFp8BlockScale(d, g).data);
+    uw[se] = reinterpret_cast<int64_t>(dense_fp8_block::ResidentFp8BlockPacked(d, u).data);
+    us[se] = reinterpret_cast<int64_t>(dense_fp8_block::ResidentFp8BlockScale(d, u).data);
+    dw[se] = reinterpret_cast<int64_t>(dense_fp8_block::ResidentFp8BlockPacked(d, dn).data);
+    ds[se] = reinterpret_cast<int64_t>(dense_fp8_block::ResidentFp8BlockScale(d, dn).data);
+  }
+  const size_t eb = static_cast<size_t>(E) * sizeof(int64_t);
+  auto up_i64 = [&](const std::vector<int64_t>& h) {
+    void* p = d.b.Alloc(eb);
+    d.b.Copy(d.q, p, h.data(), eb);
+    return p;
+  };
+  mr.gate_w = up_i64(gw);
+  mr.gate_s = up_i64(gs);
+  mr.up_w = up_i64(uw);
+  mr.up_s = up_i64(us);
+  mr.down_w = up_i64(dw);
+  mr.down_s = up_i64(ds);
+
+  // HOST-MIRROR RELEASE, the bf16 block's mechanism and policy: the routed
+  // experts are nearly the whole checkpoint (about 30 of the 35B FP8
+  // release's 35 GB), and once ResidentFp8BlockPacked has staged them nothing
+  // reads their host bytes again. That function always copies, so the device
+  // buffer is never an alias of the host one. The scale grids are a few KB
+  // per expert and stay. Synchronize first: the H2D copies are stream-async.
+  // VT_MOE_HOST_FREE=0 keeps the host copies for a peak-memory A/B.
+  static const bool host_free_on = [] {
+    const char* e = std::getenv("VT_MOE_HOST_FREE");
+    return !(e != nullptr && e[0] == '0');
+  }();
+  if (vllm::platforms::ShouldReleaseHostWeights(
+          vllm::platforms::GetPlatform(d.q.device.type).residency_policy(),
+          /*committed_compute_path=*/MoeFp8BlockFastEnabled(),
+          /*host_free_env=*/host_free_on)) {
+    d.b.Synchronize(d.q);
+    for (int64_t e = 0; e < E; ++e) {
+      const size_t se = static_cast<size_t>(e);
+      w.expert_gate_fp8_block[se].packed.ReleaseHost();
+      w.expert_up_fp8_block[se].packed.ReleaseHost();
+      w.expert_down_fp8_block[se].packed.ReleaseHost();
+    }
+  }
+  mr.ready = true;
+}
+
 // --- Grouped block-FP8 MoE block (Qwen/Qwen3.6-35B-A3B-FP8). MoeBlockBf16Cuda's
 // router, top-k, row map and combine, with the three grouped GEMMs reading the
 // experts' checkpoint bytes through vt::MoeGroupedGemmFp8Block (W8A16; ops.h).
@@ -7446,78 +7533,7 @@ DBuf MoeBlockFp8BlockCuda(Dev d, const MoeBlockWeights& w, const HfConfig& cfg,
   const Fp8BlockWeight& g0 = w.expert_gate_fp8_block.front();
   const Fp8BlockWeight& d0 = w.expert_down_fp8_block.front();
   MoeFp8BlockResident& mr = MoeFp8BlockResidentFor(&w);
-  if (!mr.ready) {
-    VT_CHECK(static_cast<int64_t>(w.expert_gate_fp8_block.size()) == E &&
-                 static_cast<int64_t>(w.expert_up_fp8_block.size()) == E &&
-                 static_cast<int64_t>(w.expert_down_fp8_block.size()) == E,
-             "grouped block-FP8 MoE: the layer carries " +
-                 std::to_string(w.expert_gate_fp8_block.size()) + " gate, " +
-                 std::to_string(w.expert_up_fp8_block.size()) + " up and " +
-                 std::to_string(w.expert_down_fp8_block.size()) + " down experts where "
-                 "the config declares num_experts=" + std::to_string(E));
-    std::vector<int64_t> gw(static_cast<size_t>(E)), gs(static_cast<size_t>(E)),
-        uw(static_cast<size_t>(E)), us(static_cast<size_t>(E)), dw(static_cast<size_t>(E)),
-        ds(static_cast<size_t>(E));
-    for (int64_t e = 0; e < E; ++e) {
-      const size_t se = static_cast<size_t>(e);
-      const Fp8BlockWeight& g = w.expert_gate_fp8_block[se];
-      const Fp8BlockWeight& u = w.expert_up_fp8_block[se];
-      const Fp8BlockWeight& dn = w.expert_down_fp8_block[se];
-      // One block geometry per projection is what the kernel is told; the
-      // loader reads it from the single quantization_config, so a mismatch
-      // here means a weight reached this block by another route.
-      VT_CHECK(g.n == I && g.k == H && u.n == I && u.k == H && dn.n == H && dn.k == I &&
-                   g.block_n == g0.block_n && g.block_k == g0.block_k &&
-                   u.block_n == g0.block_n && u.block_k == g0.block_k &&
-                   dn.block_n == d0.block_n && dn.block_k == d0.block_k,
-               "grouped block-FP8 MoE: expert " + std::to_string(e) +
-                   " does not have the layer's shapes ([I,H] gate/up, [H,I] down) and "
-                   "block geometry");
-      gw[se] = reinterpret_cast<int64_t>(dense_fp8_block::ResidentFp8BlockPacked(d, g).data);
-      gs[se] = reinterpret_cast<int64_t>(dense_fp8_block::ResidentFp8BlockScale(d, g).data);
-      uw[se] = reinterpret_cast<int64_t>(dense_fp8_block::ResidentFp8BlockPacked(d, u).data);
-      us[se] = reinterpret_cast<int64_t>(dense_fp8_block::ResidentFp8BlockScale(d, u).data);
-      dw[se] = reinterpret_cast<int64_t>(dense_fp8_block::ResidentFp8BlockPacked(d, dn).data);
-      ds[se] = reinterpret_cast<int64_t>(dense_fp8_block::ResidentFp8BlockScale(d, dn).data);
-    }
-    const size_t eb = static_cast<size_t>(E) * sizeof(int64_t);
-    auto up_i64 = [&](const std::vector<int64_t>& h) {
-      void* p = d.b.Alloc(eb);
-      d.b.Copy(d.q, p, h.data(), eb);
-      return p;
-    };
-    mr.gate_w = up_i64(gw);
-    mr.gate_s = up_i64(gs);
-    mr.up_w = up_i64(uw);
-    mr.up_s = up_i64(us);
-    mr.down_w = up_i64(dw);
-    mr.down_s = up_i64(ds);
-
-    // HOST-MIRROR RELEASE, the bf16 block's mechanism and policy: the routed
-    // experts are nearly the whole checkpoint (about 30 of the 35B FP8
-    // release's 35 GB), and once ResidentFp8BlockPacked has staged them nothing
-    // reads their host bytes again. That function always copies, so the device
-    // buffer is never an alias of the host one. The scale grids are a few KB
-    // per expert and stay. Synchronize first: the H2D copies are stream-async.
-    // VT_MOE_HOST_FREE=0 keeps the host copies for a peak-memory A/B.
-    static const bool host_free_on = [] {
-      const char* e = std::getenv("VT_MOE_HOST_FREE");
-      return !(e != nullptr && e[0] == '0');
-    }();
-    if (vllm::platforms::ShouldReleaseHostWeights(
-            vllm::platforms::GetPlatform(d.q.device.type).residency_policy(),
-            /*committed_compute_path=*/MoeFp8BlockFastEnabled(),
-            /*host_free_env=*/host_free_on)) {
-      d.b.Synchronize(d.q);
-      for (int64_t e = 0; e < E; ++e) {
-        const size_t se = static_cast<size_t>(e);
-        w.expert_gate_fp8_block[se].packed.ReleaseHost();
-        w.expert_up_fp8_block[se].packed.ReleaseHost();
-        w.expert_down_fp8_block[se].packed.ReleaseHost();
-      }
-    }
-    mr.ready = true;
-  }
+  BuildMoeFp8BlockResident(d, w, cfg);
   auto tok_it = mr.tok_map.find(T);
   if (tok_it == mr.tok_map.end()) {
     std::vector<int32_t> tok_map(static_cast<size_t>(P));
@@ -9460,8 +9476,122 @@ static void MaterializeAllDeferredExperts(const Qwen3_5MoeWeights& weights) {
   weights.load_layer_experts = nullptr;  // drop the shard keepalive
 }
 
+// T-65: the block-FP8 routed experts go from the checkpoint files straight to
+// device memory, here, at prepare time. Taken exactly when the grouped block
+// would otherwise do the same work on the first forward the long way round:
+// the grouped arm is the committed path and the platform frees host weights
+// after upload (BuildMoeFp8BlockResident's own release condition). Until now
+// the deferred experts were first copied to the host, all layers at once
+// (~32 GiB through 4 KiB mmap faults), then uploaded one 1 MiB cudaMalloc and
+// pageable copy at a time by the first request, then freed.
+//
+// Each layer's packed weights share one device allocation and its scale grids
+// another; the files are read by DeviceStream's worker threads into a small
+// page-locked pool, so host memory never holds more than that pool. The
+// resident tables are then built over those bytes, so the first request finds
+// every layer ready. The device bytes are the checkpoint's, as before.
+//
+// VT_MOE_FP8_EXPERT_STREAM=0 keeps the earlier route for a same-binary A/B.
+static bool MoeFp8ExpertStreamEnabled() {
+  static const bool on = [] {
+    const char* e = std::getenv("VT_MOE_FP8_EXPERT_STREAM");
+    return !(e != nullptr && e[0] == '0');
+  }();
+  return on;
+}
+
+static void StreamFp8BlockExperts(const Qwen3_5MoeWeights& weights,
+                                  const HfConfig& config, vt::Queue& queue) {
+  if (!weights.describe_layer_experts || !weights.load_layer_experts) return;
+  if (!MoeFp8ExpertStreamEnabled()) return;
+  const vt::DeviceType device = queue.device.type;
+  if (!vt::OpRegistered(vt::OpId::kMoeGroupedGemmFp8Block, device) ||
+      !MoeFp8BlockFastEnabled())
+    return;
+  static const bool host_free_on = [] {
+    const char* e = std::getenv("VT_MOE_HOST_FREE");
+    return !(e != nullptr && e[0] == '0');
+  }();
+  if (!vllm::platforms::ShouldReleaseHostWeights(
+          vllm::platforms::GetPlatform(device).residency_policy(),
+          /*committed_compute_path=*/MoeFp8BlockFastEnabled(),
+          /*host_free_env=*/host_free_on))
+    return;
+
+  const auto t0 = std::chrono::steady_clock::now();
+  Dev d{vt::GetBackend(device), queue};
+  vt::Backend* bk = &d.b;
+  constexpr size_t kAlign = 256;
+  auto align = [](size_t n) { return (n + kAlign - 1) & ~(kAlign - 1); };
+  std::vector<DeviceStreamPiece> pieces;
+  std::vector<std::vector<uint8_t>> scale_staging;  // alive until the final sync
+  for (size_t li = 0; li < weights.layers.size(); ++li) {
+    auto& moe = const_cast<MoeBlockWeights&>(weights.layers[li].moe);
+    const std::vector<Qwen3_5MoeWeights::ExpertPackedSource> srcs =
+        weights.describe_layer_experts(static_cast<int64_t>(li), moe);
+    size_t packed_total = 0;
+    size_t scale_total = 0;
+    for (const auto& s : srcs) {
+      VT_CHECK(s.tensor != nullptr && s.tensor->mapping != nullptr,
+               "routed-expert stream: layer " + std::to_string(li) +
+                   " has a weight with no checkpoint file to read it from");
+      packed_total += align(s.tensor->nbytes);
+      scale_total += align(s.weight->scale.bytes.size());
+    }
+    if (srcs.empty()) continue;
+    auto* packed_base = static_cast<uint8_t*>(d.b.Alloc(packed_total));
+    const std::shared_ptr<void> packed_slab(packed_base, [bk](void* p) { bk->Free(p); });
+    auto* scale_base = static_cast<uint8_t*>(d.b.Alloc(scale_total));
+    const std::shared_ptr<void> scale_slab(scale_base, [bk](void* p) { bk->Free(p); });
+    std::vector<uint8_t>& scales = scale_staging.emplace_back(scale_total, 0);
+    size_t po = 0;
+    size_t so = 0;
+    for (const auto& s : srcs) {
+      const Fp8BlockWeight& w = *s.weight;
+      // The aliasing owners keep the layer's allocation until its last weight
+      // lets go, as each weight's own allocation was kept before.
+      w.d_packed = std::shared_ptr<void>(packed_slab, packed_base + po);
+      pieces.push_back(DeviceStreamPiece{s.tensor->mapping, s.tensor->file_offset,
+                                         s.tensor->nbytes, packed_base + po});
+      po += align(s.tensor->nbytes);
+      dense_fp8_block::RecordFp8BlockScaleGrid(w);
+      std::memcpy(scales.data() + so, w.scale.bytes.data(), w.scale.bytes.size());
+      w.d_scale = std::shared_ptr<void>(scale_slab, scale_base + so);
+      so += align(w.scale.bytes.size());
+    }
+    d.b.Copy(d.q, scale_base, scales.data(), scale_total);
+  }
+  const DeviceStreamStats st =
+      StreamFileRangesToDevice(d.b, d.q, std::move(pieces), DeviceStreamOptionsFromEnv());
+  for (const Qwen3_5MoeLayerWeights& layer : weights.layers)
+    BuildMoeFp8BlockResident(d, layer.moe, config);
+  d.b.Synchronize(d.q);
+  // Both closures share the shard keepalive; every expert is on the device now.
+  weights.describe_layer_experts = nullptr;
+  weights.load_layer_experts = nullptr;
+  load_stats::AddDeviceUpload(st.piece_bytes);
+  const char* stats = std::getenv("VT_LOAD_STATS");
+  if (stats != nullptr && stats[0] != '0') {
+    const double gib = 1024.0 * 1024.0 * 1024.0;
+    const double total_s =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr,
+                 "[vt load] expert-stream  %8.3f s  %.3f GiB to device in %zu reads "
+                 "(%.3f GiB read, %.3f s, %.2f GiB/s)\n",
+                 total_s, static_cast<double>(st.piece_bytes) / gib, st.reads,
+                 static_cast<double>(st.read_bytes) / gib, st.seconds,
+                 st.seconds > 0.0 ? static_cast<double>(st.read_bytes) / gib / st.seconds
+                                  : 0.0);
+  }
+}
+
 void Qwen3_5Model::PrepareMarlinResident(const Qwen3_5MoeWeights& weights,
                                          const HfConfig& config, vt::Queue& queue) {
+  StreamFp8BlockExperts(weights, config, queue);
+  // Only the stream reads it; when the stream did not run, the routes below
+  // materialize through `load_layer_experts`, and this closure's shard
+  // keepalive must not outlive that one's.
+  weights.describe_layer_experts = nullptr;
 #ifdef VT_MARLIN_NVFP4
   // POLICY vs KERNEL-PATH split (BACKEND-PLATFORM item 2): the per-layer load
   // interleave + host release runs when (a) the platform's residency POLICY frees

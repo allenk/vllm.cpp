@@ -803,6 +803,7 @@ add_library(vllm STATIC
   src/vllm/transformers_utils/hf_cache.cpp
   src/vllm/model_executor/model_loader/read_only_file_mapping.cpp
   src/vllm/model_executor/model_loader/safetensors_reader.cpp
+  src/vllm/model_executor/model_loader/device_stream_upload.cpp
   src/vllm/model_executor/model_loader/gguf_reader.cpp
   src/vllm/model_executor/model_loader/gguf_generation_config.cpp
   src/vllm/model_executor/model_loader/gguf_dequant.cpp
