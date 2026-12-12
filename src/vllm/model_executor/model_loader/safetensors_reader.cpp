@@ -51,6 +51,54 @@ size_t DtypeSize(const std::string& dtype) {
   return 0;
 }
 
+// The header's top-level keys in appearance order, and the first one that
+// appears twice. The DOM keeps neither: it is a sorted map that collapses
+// duplicate keys.
+class HeaderKeys final : public nlohmann::json_sax<nlohmann::json> {
+ public:
+  std::vector<std::string> order;
+  std::string duplicate;
+
+  bool null() override { return true; }
+  bool boolean(bool) override { return true; }
+  bool number_integer(number_integer_t) override { return true; }
+  bool number_unsigned(number_unsigned_t) override { return true; }
+  bool number_float(number_float_t, const string_t&) override { return true; }
+  bool string(string_t&) override { return true; }
+  bool binary(binary_t&) override { return true; }
+  bool start_object(std::size_t) override {
+    ++depth_;
+    return true;
+  }
+  bool key(string_t& k) override {
+    if (depth_ == 1) {
+      if (!seen_.insert(k).second && duplicate.empty()) duplicate = k;
+      order.push_back(k);
+    }
+    return true;
+  }
+  bool end_object() override {
+    --depth_;
+    return true;
+  }
+  bool start_array(std::size_t) override {
+    ++depth_;
+    return true;
+  }
+  bool end_array() override {
+    --depth_;
+    return true;
+  }
+  bool parse_error(std::size_t, const std::string&,
+                   const nlohmann::json::exception&) override {
+    return false;
+  }
+
+ private:
+  int depth_ = 0;
+  std::set<std::string> seen_;
+};
+
 }  // namespace
 
 SafetensorsFile SafetensorsFile::Open(const std::string& path) {
@@ -77,28 +125,23 @@ SafetensorsFile SafetensorsFile::Open(const std::string& path) {
   const uint8_t* data_base = bytes + 8 + header_len;
   const size_t data_section = file_size - 8 - static_cast<size_t>(header_len);
 
-  // Parse the JSON header. The parse callback sees every key event (unlike
-  // the resulting DOM, where duplicate keys silently collapse), so use it to
-  // record header-appearance order and reject duplicate names.
-  std::vector<std::string> order;
-  std::set<std::string> seen;
-  std::string duplicate;
-  auto cb = [&](int depth, nlohmann::json::parse_event_t event,
-                nlohmann::json& parsed) -> bool {
-    if (depth == 1 && event == nlohmann::json::parse_event_t::key) {
-      std::string key = parsed.get<std::string>();
-      if (!seen.insert(key).second && duplicate.empty()) duplicate = key;
-      order.push_back(std::move(key));
-    }
-    return true;
-  };
+  // Parse the JSON header, then walk the same bytes once more as SAX events to
+  // record header-appearance order and reject duplicate names, which the DOM
+  // cannot show. Not a parse callback: nlohmann's callback parser rescans the
+  // whole top-level object each time an entry's object closes, quadratic in
+  // the entry count (22 s for one 51,663-entry shard of a 35B-A3B NVFP4
+  // checkpoint, against 0.1 s for the plain parse).
   nlohmann::json doc;
   try {
-    doc = nlohmann::json::parse(bytes + 8, data_base, cb);
+    doc = nlohmann::json::parse(bytes + 8, data_base);
   } catch (const nlohmann::json::exception& e) {
     Fail(path, std::string("JSON header parse error: ") + e.what());
   }
-  if (!duplicate.empty()) Fail(path, "duplicate entry \"" + duplicate + "\"");
+  HeaderKeys keys;
+  nlohmann::json::sax_parse(bytes + 8, data_base, &keys);
+  const std::vector<std::string>& order = keys.order;
+  if (!keys.duplicate.empty())
+    Fail(path, "duplicate entry \"" + keys.duplicate + "\"");
   if (!doc.is_object()) Fail(path, "JSON header is not an object");
 
   // (begin, end, name) per tensor entry, collected while walking the header

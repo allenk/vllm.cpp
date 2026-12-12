@@ -412,6 +412,45 @@ TEST_CASE("safetensors: duplicate tensor names throw") {
                        doctest::Contains("duplicate"), std::runtime_error);
 }
 
+TEST_CASE("safetensors: a header of 20,000 entries keeps its order and its duplicate check") {
+  // A 35B-A3B checkpoint lists one entry per expert tensor, 50,000-60,000 per
+  // shard. Names are written in descending order, so a sorted container
+  // cannot pass for header order.
+  constexpr int kEntries = 20000;
+  auto header_of = [](int entries, bool repeat_first) {
+    std::string h = "{";
+    for (int i = 0; i < entries; ++i) {
+      const int n = entries - 1 - i;
+      h += "\"t" + std::to_string(n) + "\":{\"dtype\":\"F32\",\"shape\":[1],"
+           "\"data_offsets\":[" + std::to_string(4 * i) + "," +
+           std::to_string(4 * i + 4) + "]},";
+    }
+    if (repeat_first)
+      h += "\"t" + std::to_string(entries - 1) +
+           "\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},";
+    h.back() = '}';
+    return h;
+  };
+  {
+    TempFile f(MakeSafetensors(header_of(kEntries, false),
+                               std::string(4 * kEntries, '\0')));
+    vllm::SafetensorsFile st = vllm::SafetensorsFile::Open(f.path());
+    REQUIRE(st.Names().size() == static_cast<size_t>(kEntries));
+    CHECK(st.Names().front() == "t" + std::to_string(kEntries - 1));
+    CHECK(st.Names()[1] == "t" + std::to_string(kEntries - 2));
+    CHECK(st.Names().back() == "t0");
+    CHECK(st.Get("t1").file_offset + 4 == st.Get("t0").file_offset);
+  }
+  {
+    TempFile f(MakeSafetensors(header_of(kEntries, true),
+                               std::string(4 * kEntries, '\0')));
+    const std::string want =
+        "duplicate entry \"t" + std::to_string(kEntries - 1) + "\"";
+    CHECK_THROWS_WITH_AS(vllm::SafetensorsFile::Open(f.path()),
+                         doctest::Contains(want.c_str()), std::runtime_error);
+  }
+}
+
 TEST_CASE("safetensors: shape/dtype byte-count mismatch throws") {
   // F32 [2] needs 8 bytes, offsets only cover 4.
   const char* header =
