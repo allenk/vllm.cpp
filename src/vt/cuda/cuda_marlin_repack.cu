@@ -24,6 +24,7 @@
 #include <cuda_fp8.h>
 #include <cuda_fp16.h>
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -220,11 +221,19 @@ float MarlinNvfp4CombinedScaleFactor(const std::vector<const uint8_t*>& host_sca
                                      const std::vector<size_t>& lens) {
   // _nvfp4_compute_scale_factor: ws = max(scale)*2^7; if ws < 448*2^7:
   //   sf = 2^floor(log2(448*2^7 / ws)); else 1.  (bf16 activation path.)
+  // A table of DecodeFp8E4m3 over all 256 codes: the same floats, without two
+  // ldexp calls per byte. Qwen3.6-35B-A3B-NVFP4 scans 48 MiB of scales a layer
+  // here; decoding each byte took 8.1 s over the 40 layers, the table 0.8 s.
+  static const auto decoded = [] {
+    std::array<float, 256> t{};
+    for (int b = 0; b < 256; ++b) t[static_cast<size_t>(b)] = DecodeFp8E4m3(static_cast<uint8_t>(b));
+    return t;
+  }();
   float maxscale = 0.0f;
   for (size_t t = 0; t < host_scale_bufs.size(); ++t) {
     const uint8_t* buf = host_scale_bufs[t];
     for (size_t i = 0; i < lens[t]; ++i) {
-      float v = DecodeFp8E4m3(buf[i]);
+      const float v = decoded[buf[i]];
       if (v > maxscale) maxscale = v;
     }
   }

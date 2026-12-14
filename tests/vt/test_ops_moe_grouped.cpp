@@ -709,6 +709,41 @@ TEST_CASE("CUDA moe_router_topk parallel == serial byte-for-byte (adversarial)")
 #ifdef VT_MARLIN_NVFP4
 #include "vt/cuda/marlin_repack.h"
 
+// The combined scale factor (vLLM _nvfp4_compute_scale_factor) for every pair of
+// fp8-e4m3 scale codes, two buffers of one byte each, against the factor worked
+// out here from the e4m3 definition: no host code is shared with the repack, so
+// the lookup table it decodes through has to give the same float for each code.
+// Host only: no device is needed.
+TEST_CASE("marlin NVFP4 combined scale factor matches the e4m3 definition on every code pair") {
+  const auto e4m3 = [](int b) {
+    const int exp = (b >> 3) & 0xF;
+    const int mant = b & 0x7;
+    if (exp == 0xF && mant == 0x7) return 0.0;  // NaN codes count as 0
+    const double v = exp == 0 ? std::ldexp(static_cast<double>(mant), -9)
+                              : std::ldexp(static_cast<double>(8 + mant), exp - 10);
+    return (b & 0x80) != 0 ? -v : v;
+  };
+  const auto factor = [](double maxscale) {
+    const double ws = maxscale * 128.0;
+    const double limit = 448.0 * 128.0;
+    if (!(maxscale > 0.0) || ws >= limit) return 1.0f;
+    return static_cast<float>(std::exp2(std::floor(std::log2(limit / ws))));
+  };
+  int mismatches = 0;
+  for (int a = 0; a < 256; ++a) {
+    for (int b = 0; b < 256; ++b) {
+      const uint8_t x = static_cast<uint8_t>(a);
+      const uint8_t y = static_cast<uint8_t>(b);
+      const float got = vt::cuda::MarlinNvfp4CombinedScaleFactor({&x, &y}, {1, 1});
+      const float want = factor(std::max({0.0, e4m3(a), e4m3(b)}));
+      if (std::memcmp(&got, &want, sizeof(float)) != 0 && mismatches++ < 8) {
+        MESSAGE("codes " << a << ", " << b << ": " << got << " want " << want);
+      }
+    }
+  }
+  CHECK(mismatches == 0);
+}
+
 // Fused-w13 Marlin probe (VT_MOE_FUSED_W13 lever): ONE grouped Marlin GEMM over
 // the N-concatenated gate|up (size_n=2N, output [P,2N]) + SiluAndMul on the
 // halves must match TWO grouped GEMMs (size_n=N each) + MoeSiluMul — the split
