@@ -2224,6 +2224,93 @@ TEST_CASE("qwen3_8: a block-wise FP8 MoE index loaded from disk streams its towe
   }
 }
 
+#ifdef VT_MARLIN_NVFP4
+namespace {
+
+// A one-layer, full-attention MoE checkpoint whose routed experts are its only
+// NVFP4 weights, at sizes the Marlin repack takes (each expert dimension a
+// multiple of 64). The attention tower, the shared expert and the head are
+// BF16, so a CUDA prepare builds a Marlin resident for the experts alone.
+constexpr int64_t kMarlinHidden = 128;
+constexpr int64_t kMarlinInter = 64;
+constexpr int64_t kMarlinExperts = 4;
+
+std::vector<Spec> MarlinNvfp4MoeSpecs(const std::string& p) {
+  const std::string l = p + "layers.0.";
+  const std::string sa = l + "self_attn.";
+  const std::string mlp = l + "mlp.";
+  std::vector<Spec> s{
+      {p + "embed_tokens.weight", {kMoeVocab, kMarlinHidden}},
+      {p + "norm.weight", {kMarlinHidden}},
+      {l + "input_layernorm.weight", {kMarlinHidden}},
+      {l + "post_attention_layernorm.weight", {kMarlinHidden}},
+  };
+  AppendBf16Proj(s, sa + "q_proj", kMoeQ, kMarlinHidden);
+  AppendBf16Proj(s, sa + "k_proj", kMoeKv, kMarlinHidden);
+  AppendBf16Proj(s, sa + "v_proj", kMoeKv, kMarlinHidden);
+  AppendBf16Proj(s, sa + "o_proj", kMarlinHidden, kMoeQ);
+  s.push_back({sa + "q_norm.weight", {kMoeHeadDim}});
+  s.push_back({sa + "k_norm.weight", {kMoeHeadDim}});
+  s.push_back({mlp + "gate.weight", {kMarlinExperts, kMarlinHidden}});
+  s.push_back({mlp + "shared_expert_gate.weight", {1, kMarlinHidden}});
+  for (int64_t e = 0; e < kMarlinExperts; ++e) {
+    const std::string ex = mlp + "experts." + std::to_string(e) + ".";
+    AppendNvfp4(s, ex + "gate_proj", kMarlinInter, kMarlinHidden);
+    AppendNvfp4(s, ex + "up_proj", kMarlinInter, kMarlinHidden);
+    AppendNvfp4(s, ex + "down_proj", kMarlinHidden, kMarlinInter);
+  }
+  const std::string se = mlp + "shared_expert.";
+  AppendBf16Proj(s, se + "gate_proj", kMarlinInter, kMarlinHidden);
+  AppendBf16Proj(s, se + "up_proj", kMarlinInter, kMarlinHidden);
+  AppendBf16Proj(s, se + "down_proj", kMarlinHidden, kMarlinInter);
+  AppendBf16Proj(s, "lm_head", kMoeVocab, kMarlinHidden);
+  return s;
+}
+
+HfConfig MarlinNvfp4MoeConfig() {
+  HfConfig config = OneLayerMoeConfig();
+  config.hidden_size = kMarlinHidden;
+  config.moe_intermediate_size = kMarlinInter;
+  config.num_experts = kMarlinExperts;
+  return config;
+}
+
+}  // namespace
+
+TEST_CASE("qwen3_8: a Marlin build of NVFP4 routed experts leaves no fp4 original on the device") {
+  try {
+    (void)vt::GetBackend(vt::DeviceType::kCUDA);
+  } catch (const std::runtime_error&) {
+    MESSAGE("no CUDA backend registered; skipping");
+    return;
+  }
+  // Loaded without an owner, the experts are on the host, and the build uploads
+  // them tensor by tensor through ResidentNvfp4, which hands each upload to the
+  // tensor's own `d_dev` as well as to the weight's `d_packed`/`d_scale`.
+  const std::vector<Spec> specs = MarlinNvfp4MoeSpecs("model.language_model.");
+  const HfConfig config = MarlinNvfp4MoeConfig();
+  const vllm::Qwen3_5MoeWeights w = LoadSpecs(specs, config, "nvfp4_marlin_free");
+  REQUIRE(w.layers.size() == 1u);
+  const vllm::MoeBlockWeights& moe = w.layers[0].moe;
+  REQUIRE(moe.expert_gate_fp4.size() == static_cast<size_t>(kMarlinExperts));
+
+  vt::Backend& gpu = vt::GetBackend(vt::DeviceType::kCUDA);
+  vt::Queue queue = gpu.CreateQueue();
+  vllm::Qwen3_5Model::PrepareMarlinResident(w, config, queue);
+  // The Marlin resident is what the forward reads; no handle may keep an fp4
+  // original on the device beside it.
+  for (const auto* experts : {&moe.expert_gate_fp4, &moe.expert_up_fp4, &moe.expert_down_fp4}) {
+    for (const vllm::Nvfp4Weight& x : *experts) {
+      CHECK(x.d_packed == nullptr);
+      CHECK(x.d_scale == nullptr);
+      CHECK(x.packed.d_dev == nullptr);
+      CHECK(x.scale.d_dev == nullptr);
+    }
+  }
+  gpu.DestroyQueue(queue);
+}
+#endif  // VT_MARLIN_NVFP4
+
 TEST_CASE("qwen3_8: a block-wise FP8 MoE index is refused, by name, where it cannot load") {
   auto load_message = [](const std::vector<Spec>& specs, const HfConfig& config,
                          const char* tag) {

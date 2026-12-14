@@ -6982,14 +6982,19 @@ void BuildMoeMarlinResident(Dev d, const MoeBlockWeights& w, const HfConfig& cfg
   const bool release_host = vllm::platforms::ShouldReleaseHostWeights(
       vllm::platforms::GetPlatform(d.q.device.type).residency_policy(),
       /*marlin_committed=*/MarlinMoeEnabled(), /*host_free_env=*/host_free_on);
+  // ResidentNvfp4 also hands each upload to the tensor's own `d_dev`, so both
+  // handles go: with only `d_packed`/`d_scale` reset, the fp4 originals stayed
+  // on the device for the life of the process (16.9 GiB on
+  // Qwen3.6-35B-A3B-NVFP4, beyond the memory budget the KV cache was sized to).
   for (int e = 0; e < E; ++e) {
     const size_t se = static_cast<size_t>(e);
-    w.expert_gate_fp4[se].d_packed.reset();
-    w.expert_gate_fp4[se].d_scale.reset();
-    w.expert_up_fp4[se].d_packed.reset();
-    w.expert_up_fp4[se].d_scale.reset();
-    w.expert_down_fp4[se].d_packed.reset();
-    w.expert_down_fp4[se].d_scale.reset();
+    for (const Nvfp4Weight* x :
+         {&w.expert_gate_fp4[se], &w.expert_up_fp4[se], &w.expert_down_fp4[se]}) {
+      x->d_packed.reset();
+      x->d_scale.reset();
+      x->packed.d_dev.reset();
+      x->scale.d_dev.reset();
+    }
     if (release_host) {
       w.expert_gate_fp4[se].packed.ReleaseHost();
       w.expert_gate_fp4[se].scale.ReleaseHost();
