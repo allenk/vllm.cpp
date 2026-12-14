@@ -98,9 +98,14 @@ ReadOnlyFileMapping::Reader ReadOnlyFileMapping::OpenReader() const {
   r.file_size_ = size_;
 #if defined(_WIN32)
   // A file object of its own: synchronous reads on one handle are serialized.
-  // SEQUENTIAL_SCAN lets the cache manager read ahead aggressively.
+  // No FILE_FLAG_SEQUENTIAL_SCAN: Windows puts the pages read through such a
+  // handle on the low-priority standby list, where the next load's own reads
+  // reuse them first, so every restart read the checkpoint from the disk again
+  // (Qwen3.6-35B-A3B-FP8 at 2.1-2.4 GiB/s on four consecutive starts, against
+  // 9-11 GiB/s from the file cache). Eight readers with their own handles reach
+  // the disk's full rate without the hint.
   HANDLE h = ::ReOpenFile(static_cast<HANDLE>(file_handle_), GENERIC_READ,
-                          FILE_SHARE_READ, FILE_FLAG_SEQUENTIAL_SCAN);
+                          FILE_SHARE_READ, 0);
   if (h == INVALID_HANDLE_VALUE) throw Win32Error("ReOpenFile");
   r.handle_ = h;
 #else
