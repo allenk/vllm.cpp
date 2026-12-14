@@ -147,6 +147,9 @@ void PrepareQwen3_5Dense(LoadedModel& model, const HfConfig& config,
   // inside a CUDA-graph capture. No-op on CPU, on a non-FP8 owner, and when the
   // merge is rolled back (VT_GDN_MERGED_QKVZ_FP8=0).
   Qwen3_5DenseModel::PrepareGdnFp8Resident(qwen.weights(), config, queue);
+  // The block-wise FP8 projections the loader left in the checkpoint,
+  // streamed to the device here rather than by the first request.
+  Qwen3_5DenseModel::PrepareDenseFp8BlockResident(qwen.weights(), config, queue);
 }
 
 ForwardLogits ForwardQwen3_5Dense(LoadedModel& model,

@@ -23,10 +23,12 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <memory>
 #include <random>
@@ -36,7 +38,10 @@
 #include <utility>
 #include <vector>
 
+#include "vllm/model_executor/layers/quantization/fp8_block_quant.h"
+#include "vllm/model_executor/model_loader/device_stream_upload.h"
 #include "vllm/model_executor/model_loader/safetensors_reader.h"
+#include "vllm/model_executor/models/dense_fp8_block_gemm.h"
 #include "vllm/model_executor/models/model_registry.h"
 #include "vllm/model_executor/models/qwen3_5_dense.h"
 #include "vllm/model_executor/models/qwen3_5_weights.h"
@@ -705,4 +710,139 @@ TEST_CASE("fp8 block weight: Prepare ACCEPTS a block checkpoint on a device that
   REQUIRE_FALSE(q.Empty());
   CHECK(q.block_n == 128);
   CHECK(q.block_k == 128);
+}
+
+// Projections left in the checkpoint ------------------------------------------
+// The dense loader may leave a block-wise projection in the checkpoint
+// (`LoadQwen3_5DenseLayer`'s `fp8_block_from_file`, which `LoadQwen3_5Dense`
+// turns on for a device that holds the weights). Such a weight carries no host
+// bytes, and the resident builders read its file. On the CPU backend the
+// "device" buffer is host memory, so the bytes it receives can be compared with
+// the fixture's.
+namespace {
+
+struct FromFileFixture {
+  TempCheckpoint ckpt{DenseFixture(ProjArm::kBlockBf16Scale)};
+  HfConfig config = DenseConfig(BlockQuantJson());
+  std::vector<SafetensorsFile> shards;
+  vllm::Fp8BlockQuantConfig block;
+  vllm::TensorResolver get;
+  std::function<bool(const std::string&)> has;
+
+  FromFileFixture() {
+    shards.push_back(SafetensorsFile::Open(ckpt.path()));
+    block = vllm::ReadFp8BlockQuantConfig(config);
+    const SafetensorsFile* file = &shards[0];
+    get = [file](const std::string& name) -> const vllm::StTensor& {
+      return file->Get(name);
+    };
+    has = [file](const std::string& name) {
+      const std::vector<std::string>& names = file->Names();
+      return std::find(names.begin(), names.end(), name) != names.end();
+    };
+  }
+  vllm::Qwen3_5DenseLayerWeights Layer(bool from_file) const {
+    return vllm::LoadQwen3_5DenseLayer(get, has, "full_attention", 0, "model.",
+                                       block, from_file);
+  }
+};
+
+std::vector<uint8_t> Concat(std::vector<uint8_t> a, const std::vector<uint8_t>& b) {
+  a.insert(a.end(), b.begin(), b.end());
+  return a;
+}
+
+bool DeviceBytesAre(const void* device, const std::vector<uint8_t>& expect) {
+  return device != nullptr &&
+         std::memcmp(device, expect.data(), expect.size()) == 0;
+}
+
+}  // namespace
+
+TEST_CASE("fp8 block weight: a projection left in the checkpoint reaches the device from its file") {
+  const FromFileFixture f;
+  REQUIRE(f.block.block_quant);
+  const vllm::Qwen3_5DenseLayerWeights layer = f.Layer(/*from_file=*/true);
+  const vllm::Qwen3_5DenseLayerWeights copied = f.Layer(/*from_file=*/false);
+
+  const Fp8BlockWeight& o = layer.attn.o_proj_fp8_block;
+  const Fp8BlockWeight& oc = copied.attn.o_proj_fp8_block;
+  // Still a populated block weight to every dispatch, with no host copy.
+  CHECK_FALSE(o.Empty());
+  CHECK_FALSE(o.packed.HasHostBytes());
+  REQUIRE(o.packed_file != nullptr);
+  CHECK(oc.packed_file == nullptr);
+  CHECK(oc.packed.HasHostBytes());
+  CHECK(o.n == oc.n);
+  CHECK(o.k == oc.k);
+  REQUIRE(o.scale.bytes.size() == oc.scale.bytes.size());
+  CHECK(std::memcmp(o.scale.bytes.data(), oc.scale.bytes.data(),
+                    o.scale.bytes.size()) == 0);
+
+  vt::Backend& backend = vt::GetBackend(vt::DeviceType::kCPU);
+  vt::Queue queue = backend.CreateQueue();
+  const vllm::dense_attn::Dev d{backend, queue};
+
+  // Outside a fill scope the build reads the file before it returns.
+  const vt::Tensor ot = vllm::dense_fp8_block::ResidentFp8BlockPacked(d, o);
+  CHECK(DeviceBytesAre(ot.data, Fp8Walk({o.n, o.k})));
+
+  // Inside one, the merged build only records the two shard ranges; the bytes
+  // arrive when the recorded pieces are streamed.
+  std::vector<vllm::DeviceStreamPiece> pieces;
+  const void* gate_up = nullptr;
+  {
+    vllm::dense_fp8_block::Fp8BlockFileFillScope scope(&pieces);
+    const vllm::dense_fp8_block::Fp8BlockShard gu[2] = {
+        {&layer.mlp.gate_proj_fp8_block, "gate_proj"},
+        {&layer.mlp.up_proj_fp8_block, "up_proj"}};
+    gate_up = vllm::dense_fp8_block::ResidentFp8BlockMerged(
+                  d, vt::kFp8BlockGateUpSwiGLU, "gate_up_proj", gu, 2,
+                  layer.mlp.gate_up_fp8_block_merged)
+                  .packed.data;
+  }
+  CHECK(vllm::dense_fp8_block::Fp8BlockFileFillSink() == nullptr);
+  REQUIRE(pieces.size() == 2);
+  (void)vllm::StreamFileRangesToDevice(backend, queue, std::move(pieces),
+                                       vllm::DeviceStreamOptions{});
+  CHECK(DeviceBytesAre(gate_up, Concat(Fp8Walk({512, 256}), Fp8Walk({512, 256}))));
+}
+
+TEST_CASE("fp8 block weight: the dense prepare streams every projection left in the checkpoint") {
+  FromFileFixture f;
+  // RoPE on, so the merged q|k|v arm is the forward's choice wherever the fused
+  // preamble op is registered; the case holds for either arm.
+  f.config.rotary_dim = 64;
+  vt::Queue queue = vt::GetBackend(vt::DeviceType::kCPU).CreateQueue();
+
+  vllm::Qwen3_5DenseWeights w;
+  w.layers.push_back(f.Layer(/*from_file=*/true));
+  vllm::Qwen3_5DenseModel::PrepareDenseFp8BlockResident(w, f.config, queue);
+  const vllm::FullAttnLayerWeights& a = w.layers[0].attn;
+  const vllm::DenseMlpWeights& m = w.layers[0].mlp;
+
+  // Exactly one q|k|v arm was built, with the checkpoint's bytes.
+  const bool qkv_merged = a.qkv_fp8_block_merged.d_packed != nullptr;
+  CHECK(qkv_merged != (a.q_proj_fp8_block.d_packed != nullptr));
+  if (qkv_merged) {
+    CHECK(DeviceBytesAre(a.qkv_fp8_block_merged.d_packed.get(),
+                         Concat(Concat(Fp8Walk({256, 256}), Fp8Walk({128, 256})),
+                                Fp8Walk({128, 256}))));
+  } else {
+    CHECK(DeviceBytesAre(a.q_proj_fp8_block.d_packed.get(), Fp8Walk({256, 256})));
+    CHECK(DeviceBytesAre(a.k_proj_fp8_block.d_packed.get(), Fp8Walk({128, 256})));
+    CHECK(DeviceBytesAre(a.v_proj_fp8_block.d_packed.get(), Fp8Walk({128, 256})));
+  }
+  CHECK(DeviceBytesAre(a.o_proj_fp8_block.d_packed.get(), Fp8Walk({256, 256})));
+  CHECK(DeviceBytesAre(m.gate_up_fp8_block_merged.d_packed.get(),
+                       Concat(Fp8Walk({512, 256}), Fp8Walk({512, 256}))));
+  CHECK(m.gate_proj_fp8_block.d_packed == nullptr);
+  CHECK(DeviceBytesAre(m.down_proj_fp8_block.d_packed.get(), Fp8Walk({256, 512})));
+
+  // A load that copied its weights to the host is left to the forward.
+  vllm::Qwen3_5DenseWeights c;
+  c.layers.push_back(f.Layer(/*from_file=*/false));
+  vllm::Qwen3_5DenseModel::PrepareDenseFp8BlockResident(c, f.config, queue);
+  CHECK(c.layers[0].attn.o_proj_fp8_block.d_packed == nullptr);
+  CHECK(c.layers[0].mlp.gate_up_fp8_block_merged.d_packed == nullptr);
 }

@@ -179,6 +179,17 @@ bool DirectDeviceLoadEligible(vt::Queue* queue) {
   return platform.residency_policy().release_host_weights_after_upload;
 }
 
+// Leave the block-wise FP8 projections in the checkpoint when the device
+// holds them: the platforms and switches of the direct-device load, on a device
+// with the block-scaled GEMM. Qwen3_5DenseModel::PrepareDenseFp8BlockResident
+// streams them to the device. VT_DENSE_FP8_BLOCK_STREAM=0 keeps the host copy.
+bool DenseFp8BlockFromFile(vt::Queue* queue) {
+  if (!DirectDeviceLoadEligible(queue)) return false;
+  if (!dense_fp8_block::BlockFp8Runnable(queue->device.type)) return false;
+  const char* e = std::getenv("VT_DENSE_FP8_BLOCK_STREAM");
+  return !(e != nullptr && e[0] == '0');
+}
+
 void StageAndReleaseLoadedDense(Qwen3_5DenseWeights& weights,
                                 vt::Queue& queue) {
   Qwen3_5DenseModel::PrepareBf16Resident(weights, queue);
@@ -581,9 +592,24 @@ void LoadGdnSmallTensors(const TensorResolver& get, const std::string& la,
   g.norm_weight = LoadModelBf16Direct(get, la + "norm.weight");
 }
 
+// A block-wise FP8 projection: copied to the host, or, when the device will
+// hold it (`from_file`, see DenseFp8BlockFromFile), left in the checkpoint for
+// the prepare to stream to the device.
+Fp8BlockWeight LoadFp8BlockProjection(const TensorResolver& get,
+                                      const std::string& proj,
+                                      const Fp8BlockQuantConfig& block,
+                                      bool from_file) {
+  return from_file
+             ? dense_loaders::LoadFp8BlockFromFile(get, proj, block.block_n,
+                                                   block.block_k)
+             : dense_loaders::LoadFp8BlockRaw(get, proj, block.block_n,
+                                              block.block_k);
+}
+
 GdnLayerWeights LoadGdnDense(const TensorResolver& get, const TensorExists& has,
                              const std::string& base,
-                             const Fp8BlockQuantConfig& block) {
+                             const Fp8BlockQuantConfig& block,
+                             bool fp8_block_from_file = false) {
   const std::string la = base + "linear_attn.";
   GdnLayerWeights g;
   // MODEL-QWEN35-GDN-EXL3 (#2495 item 4). FIRST and EXCLUSIVE, for the reason
@@ -647,10 +673,10 @@ GdnLayerWeights LoadGdnDense(const TensorResolver& get, const TensorExists& has,
   // per-tensor one at every site that probes `F8_E4M3`, because a block-wise
   // weight IS `F8_E4M3` and fell into the per-tensor arm (#1166).
   if (IsFp8BlockProjection(has, la + "in_proj_qkv", qkv_probe.dtype, block)) {
-    g.in_proj_qkv_fp8_block = dense_loaders::LoadFp8BlockRaw(
-        get, la + "in_proj_qkv", block.block_n, block.block_k);
-    g.in_proj_z_fp8_block = dense_loaders::LoadFp8BlockRaw(
-        get, la + "in_proj_z", block.block_n, block.block_k);
+    g.in_proj_qkv_fp8_block = LoadFp8BlockProjection(
+        get, la + "in_proj_qkv", block, fp8_block_from_file);
+    g.in_proj_z_fp8_block = LoadFp8BlockProjection(get, la + "in_proj_z", block,
+                                                   fp8_block_from_file);
   } else if (qkv_probe.dtype == "F8_E4M3") {
     g.in_proj_qkv_fp8 = LoadFp8RawShared(get, la + "in_proj_qkv");
     g.in_proj_z_fp8 = LoadFp8RawShared(get, la + "in_proj_z");
@@ -664,8 +690,8 @@ GdnLayerWeights LoadGdnDense(const TensorResolver& get, const TensorExists& has,
     g.out_proj_fp4 = LoadNvfp4AnyNaming(get, has, la + "out_proj");
   } else if (IsFp8BlockProjection(has, la + "out_proj",
                                   get(la + "out_proj.weight").dtype, block)) {
-    g.out_proj_fp8_block = dense_loaders::LoadFp8BlockRaw(
-        get, la + "out_proj", block.block_n, block.block_k);
+    g.out_proj_fp8_block = LoadFp8BlockProjection(get, la + "out_proj", block,
+                                                  fp8_block_from_file);
   } else if (get(la + "out_proj.weight").dtype == "F8_E4M3") {
     // Same rule as the in_proj shards above, and for the same measured reason:
     // the bf16 arm dequantizes this tower and then runs it as a cuBLAS `gemvx`,
@@ -682,7 +708,8 @@ GdnLayerWeights LoadGdnDense(const TensorResolver& get, const TensorExists& has,
 FullAttnLayerWeights LoadAttnDense(const TensorResolver& get,
                                    const TensorExists& has,
                                    const std::string& base,
-                                   const Fp8BlockQuantConfig& block) {
+                                   const Fp8BlockQuantConfig& block,
+                                   bool fp8_block_from_file) {
   const std::string sa = base + "self_attn.";
   FullAttnLayerWeights a;
   // MODEL-QWEN35-EXL3 (#2495 item 3). FIRST and exclusive, and selected by
@@ -725,8 +752,7 @@ FullAttnLayerWeights LoadAttnDense(const TensorResolver& get,
     }
     const std::string dtype = get(name + ".weight").dtype;
     if (IsFp8BlockProjection(has, name, dtype, block)) {
-      fp8_block = dense_loaders::LoadFp8BlockRaw(get, name, block.block_n,
-                                                 block.block_k);
+      fp8_block = LoadFp8BlockProjection(get, name, block, fp8_block_from_file);
     } else if (dtype == "F8_E4M3") {
       fp8 = LoadFp8RawShared(get, name);
     } else {
@@ -749,7 +775,8 @@ FullAttnLayerWeights LoadAttnDense(const TensorResolver& get,
 // Dense SwiGLU MLP: gate/up/down all W4A4-quantized -> fp4-resident (§5 6a).
 DenseMlpWeights LoadDenseMlp(const TensorResolver& get, const TensorExists& has,
                              const std::string& base,
-                             const Fp8BlockQuantConfig& block) {
+                             const Fp8BlockQuantConfig& block,
+                             bool fp8_block_from_file) {
   const std::string mlp = base + "mlp.";
   DenseMlpWeights m;
   // MODEL-QWEN35-EXL3 (#2495 item 3). FIRST and exclusive, for the same reason
@@ -774,12 +801,12 @@ DenseMlpWeights LoadDenseMlp(const TensorResolver& get, const TensorExists& has,
     // "expected BF16". Loaded UNMERGED: block scales concatenate losslessly
     // along N, so merging gate+up is simpler here than in the per-tensor case
     // and #1189 M6 owns it rather than this row guessing at the layout.
-    m.gate_proj_fp8_block = dense_loaders::LoadFp8BlockRaw(
-        get, mlp + "gate_proj", block.block_n, block.block_k);
-    m.up_proj_fp8_block = dense_loaders::LoadFp8BlockRaw(
-        get, mlp + "up_proj", block.block_n, block.block_k);
-    m.down_proj_fp8_block = dense_loaders::LoadFp8BlockRaw(
-        get, mlp + "down_proj", block.block_n, block.block_k);
+    m.gate_proj_fp8_block = LoadFp8BlockProjection(get, mlp + "gate_proj",
+                                                   block, fp8_block_from_file);
+    m.up_proj_fp8_block = LoadFp8BlockProjection(get, mlp + "up_proj", block,
+                                                 fp8_block_from_file);
+    m.down_proj_fp8_block = LoadFp8BlockProjection(get, mlp + "down_proj",
+                                                   block, fp8_block_from_file);
   } else {
     m.gate_up_proj = dense_loaders::LoadMergedBf16RawNK(
         get, {mlp + "gate_proj.weight", mlp + "up_proj.weight"});
@@ -941,7 +968,8 @@ OwnedTensor MaterializeCtNvfp4Bf16Transposed(const TensorResolver& get,
 Qwen3_5DenseLayerWeights LoadQwen3_5DenseLayer(
     const TensorResolver& get, const TensorExists& has,
     const std::string& layer_type, int64_t layer_idx,
-    const std::string& backbone_prefix, const Fp8BlockQuantConfig& block) {
+    const std::string& backbone_prefix, const Fp8BlockQuantConfig& block,
+    bool fp8_block_from_file) {
   // FIX-PROBE-CANNOT-SAY-NO (#1258): every dense-layer path funnels through this
   // overload, so one check here covers the production loader, both resolver-only
   // seams, and whatever probe a caller supplies next.
@@ -963,14 +991,14 @@ Qwen3_5DenseLayerWeights LoadQwen3_5DenseLayer(
       get, exl3, base + "post_attention_layernorm.weight");
   if (layer_type == "linear_attention") {
     layer.is_linear_attention = true;
-    layer.gdn = LoadGdnDense(get, has, base, block);
+    layer.gdn = LoadGdnDense(get, has, base, block, fp8_block_from_file);
   } else if (layer_type == "full_attention") {
     layer.is_linear_attention = false;
-    layer.attn = LoadAttnDense(get, has, base, block);
+    layer.attn = LoadAttnDense(get, has, base, block, fp8_block_from_file);
   } else {
     VT_CHECK(false, "qwen3_5 dense: unknown layer_type " + layer_type);
   }
-  layer.mlp = LoadDenseMlp(get, has, base, block);
+  layer.mlp = LoadDenseMlp(get, has, base, block, fp8_block_from_file);
   return layer;
 }
 
@@ -1203,10 +1231,12 @@ Qwen3_5DenseWeights LoadQwen3_5Dense(const std::vector<SafetensorsFile>& shards,
   }
   w.layers.reserve(static_cast<size_t>(config.num_hidden_layers));
   bool direct_device = DirectDeviceLoadEligible(load_queue);
+  const bool fp8_block_from_file =
+      block.block_quant && DenseFp8BlockFromFile(load_queue);
   for (int64_t l = 0; l < config.num_hidden_layers; ++l) {
     w.layers.push_back(LoadQwen3_5DenseLayer(
         get, has, config.layer_types[static_cast<size_t>(l)], l, backbone,
-        block));
+        block, fp8_block_from_file));
     if (direct_device) {
       direct_device = IsPlainBf16Qwen3_5Dense(w);
       if (direct_device) StageAndReleaseLoadedDense(w, *load_queue);

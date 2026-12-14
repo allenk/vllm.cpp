@@ -1014,7 +1014,7 @@ void LoadMoeExpertsFp8BlockInto(const TensorResolver& get,
   }
 }
 
-// The stream arm of the loader above (T-65): the same tensors in the same order
+// The stream arm of the loader above: the same tensors in the same order
 // under the same checks, with each packed weight's bytes left in the checkpoint
 // and its tensor returned for a file-to-device copy.
 std::vector<Qwen3_5MoeWeights::ExpertPackedSource> DescribeMoeExpertsFp8BlockInto(

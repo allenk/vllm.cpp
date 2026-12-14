@@ -53,12 +53,16 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "vllm/model_executor/model_loader/device_stream_upload.h"
+#include "vllm/model_executor/model_loader/safetensors_reader.h"  // load_stats
 #include "vllm/model_executor/models/dense_device_glue.h"  // Dev/DBuf/MakeTensor
 #include "vllm/model_executor/models/qwen3_5_weights.h"    // Fp8BlockWeight
 #include "vt/backend.h"
@@ -217,6 +221,61 @@ inline bool BlockFp8Runnable(vt::DeviceType device) {
          vt::OpRegistered(vt::OpId::kMatmulFp8BlockScaled, device);
 }
 
+// Weights the loader left in the checkpoint (`Fp8BlockWeight::packed_file`)
+// reach the device from the file, never through a host copy of the weight.
+//
+// Outside a fill scope each resident build streams its own bytes before it
+// returns. Inside one (the dense prepare, Qwen3_5DenseModel::
+// PrepareDenseFp8BlockResident) the builds only allocate and record their file
+// ranges, and the scope's owner streams all of them in one pass afterwards:
+// until it does, those device buffers hold no weight, so nothing may run a GEMM
+// in between.
+inline std::vector<DeviceStreamPiece>*& Fp8BlockFileFillSink() {
+  static thread_local std::vector<DeviceStreamPiece>* sink = nullptr;
+  return sink;
+}
+
+class Fp8BlockFileFillScope {
+ public:
+  explicit Fp8BlockFileFillScope(std::vector<DeviceStreamPiece>* pieces)
+      : outer_(Fp8BlockFileFillSink()) {
+    Fp8BlockFileFillSink() = pieces;
+  }
+  ~Fp8BlockFileFillScope() { Fp8BlockFileFillSink() = outer_; }
+  Fp8BlockFileFillScope(const Fp8BlockFileFillScope&) = delete;
+  Fp8BlockFileFillScope& operator=(const Fp8BlockFileFillScope&) = delete;
+
+ private:
+  std::vector<DeviceStreamPiece>* outer_;
+};
+
+// Fills one weight's `n * k` device bytes at `dst` from its checkpoint file.
+// Outside a fill scope this is a resident the prepare did not build (an arm it
+// did not predict), so it is reported under VT_LOAD_STATS.
+template <class DevT>
+inline void FillFp8BlockFromFile(DevT d, const Fp8BlockWeight& w,
+                                 const std::string& what, void* dst) {
+  VT_CHECK(w.packed_file != nullptr,
+           "block-wise FP8: '" + what +
+               "' has no host bytes and no checkpoint file to read them from");
+  const size_t bytes = static_cast<size_t>(w.n) * static_cast<size_t>(w.k);
+  DeviceStreamPiece piece{w.packed_file, w.packed_file_offset, bytes, dst};
+  if (std::vector<DeviceStreamPiece>* sink = Fp8BlockFileFillSink()) {
+    sink->push_back(std::move(piece));
+    return;
+  }
+  std::vector<DeviceStreamPiece> one;
+  one.push_back(std::move(piece));
+  const DeviceStreamStats st =
+      StreamFileRangesToDevice(d.b, d.q, std::move(one), DeviceStreamOptionsFromEnv());
+  load_stats::AddDeviceUpload(st.piece_bytes);
+  const char* stats = std::getenv("VT_LOAD_STATS");
+  if (stats != nullptr && stats[0] != '0') {
+    std::fprintf(stderr, "[vt load] fp8-block file fill outside prepare: '%s' %.3f MiB\n",
+                 what.c_str(), static_cast<double>(bytes) / (1024.0 * 1024.0));
+  }
+}
+
 // Device-resident view over an Fp8BlockWeight's raw fp8 [N,K] bytes, uploaded
 // ONCE (lazily) and reused across every forward step — the same seam
 // `ResidentFp8` and `ResidentNvfp4` use. The shared_ptr in the (const) weight
@@ -245,19 +304,25 @@ inline Tensor ResidentFp8BlockPacked(DevT d, const Fp8BlockWeight& w) {
   // released (the grouped block-FP8 MoE block frees the routed experts'), so
   // the host byte count says nothing any more.
   if (!w.d_packed) {
-    VT_CHECK(w.packed.bytes.size() ==
-                 static_cast<size_t>(w.n) * static_cast<size_t>(w.k),
-             "block-wise FP8: the packed weight carries " +
-                 std::to_string(w.packed.bytes.size()) + " bytes where its [" +
-                 std::to_string(w.n) + ", " + std::to_string(w.k) +
-                 "] shape needs exactly one fp8-e4m3fn byte per element, " +
-                 std::to_string(static_cast<size_t>(w.n) *
-                                static_cast<size_t>(w.k)));
-    const size_t pb = w.packed.bytes.size();
-    void* p = d.b.Alloc(pb);
-    d.b.Copy(d.q, p, w.packed.bytes.data(), pb);
+    const size_t pb = static_cast<size_t>(w.n) * static_cast<size_t>(w.k);
     Backend* bk = &d.b;
-    w.d_packed = std::shared_ptr<void>(p, [bk](void* q) { bk->Free(q); });
+    if (!w.packed.HasHostBytes() && w.packed_file != nullptr) {
+      // The loader left the bytes in the checkpoint; the file range is the
+      // tensor's own `n * k` bytes (LoadFp8BlockMeta checked its size).
+      void* p = d.b.Alloc(pb);
+      w.d_packed = std::shared_ptr<void>(p, [bk](void* q) { bk->Free(q); });
+      FillFp8BlockFromFile(d, w, "packed weight", p);
+    } else {
+      VT_CHECK(w.packed.bytes.size() == pb,
+               "block-wise FP8: the packed weight carries " +
+                   std::to_string(w.packed.bytes.size()) + " bytes where its [" +
+                   std::to_string(w.n) + ", " + std::to_string(w.k) +
+                   "] shape needs exactly one fp8-e4m3fn byte per element, " +
+                   std::to_string(pb));
+      void* p = d.b.Alloc(pb);
+      d.b.Copy(d.q, p, w.packed.bytes.data(), pb);
+      w.d_packed = std::shared_ptr<void>(p, [bk](void* q) { bk->Free(q); });
+    }
   }
   return dense_attn::MakeTensor(w.d_packed.get(), DType::kI8, d.q.device,
                                 {w.n, w.k});
@@ -539,13 +604,17 @@ inline Fp8BlockMergedView ResidentFp8BlockMerged(
   size_t scale_bytes = 0;
   for (int i = 0; i < count; ++i) {
     const Fp8BlockWeight& w = *shards[i].w;
-    VT_CHECK(w.packed.bytes.size() == static_cast<size_t>(w.n * w.k),
+    const size_t nk = static_cast<size_t>(w.n) * static_cast<size_t>(w.k);
+    // A shard the loader left in the checkpoint carries no host bytes; its
+    // file range is its own `n * k` bytes (LoadFp8BlockMeta checked them).
+    VT_CHECK(w.packed.HasHostBytes() ? w.packed.bytes.size() == nk
+                                     : w.packed_file != nullptr,
              std::string("block-wise FP8 merged '") + group + "': shard '" +
                  shards[i].name +
                  "' does not carry exactly one fp8 byte per element");
     n_total += w.n;
     scale_rows += w.scale.shape[0];
-    packed_bytes += w.packed.bytes.size();
+    packed_bytes += nk;
     scale_bytes += w.scale.bytes.size();
   }
   // The property the whole merge rests on, asserted rather than assumed: the
@@ -572,9 +641,14 @@ inline Fp8BlockMergedView ResidentFp8BlockMerged(
                                        [bk](void* q) { bk->Free(q); });
     auto* pdst = static_cast<uint8_t*>(pp);
     for (int i = 0; i < count; ++i) {
-      const auto& src = shards[i].w->packed.bytes;
-      d.b.Copy(d.q, pdst, src.data(), src.size());
-      pdst += src.size();
+      const Fp8BlockWeight& sw = *shards[i].w;
+      const size_t nk = static_cast<size_t>(sw.n) * static_cast<size_t>(sw.k);
+      if (sw.packed.HasHostBytes()) {
+        d.b.Copy(d.q, pdst, sw.packed.bytes.data(), nk);
+      } else {
+        FillFp8BlockFromFile(d, sw, std::string(group) + "." + shards[i].name, pdst);
+      }
+      pdst += nk;
     }
     void* sp = d.b.Alloc(scale_bytes);
     std::shared_ptr<void> scale_owner(sp, [bk](void* q) { bk->Free(q); });

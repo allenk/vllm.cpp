@@ -797,7 +797,7 @@ TEST_CASE("safetensors: interior-page release never drops a neighbor's bytes") {
 }
 #endif
 
-// ---- T-65: positional reads and the file-to-device stream ------------------
+// ---- positional reads and the file-to-device stream ------------------------
 
 namespace {
 

@@ -211,8 +211,9 @@ inline float ReadF32Scalar(const TensorResolver& get, const std::string& name) {
 // with no host bytes, and hands back the checkpoint tensor that holds them
 // through `packed_src`, for a caller that moves those bytes itself (straight
 // from the file to the device: the routed-expert stream in qwen3_5.cpp). Such
-// a weight must get its `d_packed` before anything reads it;
-// ResidentFp8BlockPacked refuses it otherwise, because it has no bytes to stage.
+// a weight must get its `d_packed` before anything reads it, or carry its file
+// (LoadFp8BlockFromFile below); ResidentFp8BlockPacked refuses it otherwise,
+// because it has no bytes to stage.
 inline Fp8BlockWeight LoadFp8BlockMeta(const TensorResolver& get,
                                        const std::string& proj, int64_t block_n,
                                        int64_t block_k,
@@ -299,6 +300,27 @@ inline Fp8BlockWeight LoadFp8BlockRaw(const TensorResolver& get,
   r.packed = MakeOwned(vt::DType::kI8, {r.n, r.k});
   std::memcpy(r.packed.bytes.data(), w->data, w->nbytes);
   MaybeReleaseSourcePages(w->data, w->nbytes);
+  return r;
+}
+
+// LoadFp8BlockRaw without the copy, for a weight the device will hold: the
+// packed bytes stay in the checkpoint, and the weight records the file and the
+// offset (`packed_file`, `packed_file_offset`) for the resident build to read
+// them from (dense_fp8_block_gemm.h). A tensor with no file behind it (an
+// in-memory fixture) is copied, as LoadFp8BlockRaw copies it.
+inline Fp8BlockWeight LoadFp8BlockFromFile(const TensorResolver& get,
+                                           const std::string& proj,
+                                           int64_t block_n, int64_t block_k) {
+  const StTensor* w = nullptr;
+  Fp8BlockWeight r = LoadFp8BlockMeta(get, proj, block_n, block_k, &w);
+  if (w->mapping == nullptr) {
+    r.packed = MakeOwned(vt::DType::kI8, {r.n, r.k});
+    std::memcpy(r.packed.bytes.data(), w->data, w->nbytes);
+    MaybeReleaseSourcePages(w->data, w->nbytes);
+    return r;
+  }
+  r.packed_file = w->mapping;
+  r.packed_file_offset = w->file_offset;
   return r;
 }
 

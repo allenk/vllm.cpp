@@ -61,7 +61,7 @@
 #include "vllm/model_executor/models/dense_fp8_gemm.h"   // dense_fp8:: FP8 W8A8 seam (#940)
 #include "vllm/model_executor/models/dense_nvfp4_gemm.h"  // dense_nvfp4::MarlinDenseEnabled
 #include "vllm/model_executor/model_loader/nvfp4_dequant.h"
-#include "vllm/model_executor/model_loader/device_stream_upload.h"  // T-65 expert stream
+#include "vllm/model_executor/model_loader/device_stream_upload.h"
 #include "vt/backend.h"
 #include "vt/breakable_graph.h"  // ENG-CUDAGRAPH-BREAK W4: the shared capture seam
 #include "vt/persistent_step_input.h"  // ENG-CUDAGRAPH-BREAK W4: the persistent step inputs
@@ -4265,6 +4265,17 @@ bool MergedGdnQkvzEnabled(Dev d) {
          vllm::platforms::GetPlatform(d.q.device.type).needs_weight_staging();
 }
 
+// Whether a block-wise FP8 GDN in-projection runs as the merged [qkv;z] GEMM.
+// Asked by ProjectGdnQkvz, and by Qwen3_5DenseModel::PrepareDenseFp8BlockResident
+// so that the prepare builds the operand the forward reads.
+bool UseMergedBlockFp8GdnQkvz(Dev d, const GdnLayerWeights& w, DType indt,
+                              DType outdt) {
+  return detail::ShouldUseMergedGdnQkvz(detail::GdnMergedQkvzEligibility{
+      MergedGdnQkvzEnabled(d),
+      vllm::platforms::GetPlatform(d.q.device.type).needs_weight_staging(),
+      !w.in_proj_z_fp8_block.Empty(), indt == outdt});
+}
+
 struct GdnQkvzOutput {
   std::optional<DBuf> packed_owner;
   std::optional<DBuf> mixed_owner;
@@ -4517,10 +4528,7 @@ GdnQkvzOutput ProjectGdnQkvzRaw(Dev d, const GdnLayerWeights& w,
     // output carries the dtype each split GEMM would have emitted, which is
     // also what GdnProjectedMixedQkvDType predicts for this arm; each output
     // element is the same block-scaled dot product, only launched once.
-    if (detail::ShouldUseMergedGdnQkvz(detail::GdnMergedQkvzEligibility{
-            MergedGdnQkvzEnabled(d),
-            vllm::platforms::GetPlatform(d.q.device.type).needs_weight_staging(),
-            !w.in_proj_z_fp8_block.Empty(), indt == outdt})) {
+    if (UseMergedBlockFp8GdnQkvz(d, w, indt, outdt)) {
       const dense_fp8_block::Fp8BlockShard qkvz_shards[2] = {
           {&w.in_proj_qkv_fp8_block, "in_proj_qkv"},
           {&w.in_proj_z_fp8_block, "in_proj_z"}};
@@ -9476,7 +9484,7 @@ static void MaterializeAllDeferredExperts(const Qwen3_5MoeWeights& weights) {
   weights.load_layer_experts = nullptr;  // drop the shard keepalive
 }
 
-// T-65: the block-FP8 routed experts go from the checkpoint files straight to
+// The block-FP8 routed experts go from the checkpoint files straight to
 // device memory, here, at prepare time. Taken exactly when the grouped block
 // would otherwise do the same work on the first forward the long way round:
 // the grouped arm is the committed path and the platform frees host weights
@@ -9714,6 +9722,130 @@ void Qwen3_5DenseModel::PrepareGdnFp8Resident(
     built = true;
   }
   if (built) d.b.Synchronize(d.q);
+}
+
+// The dense tower's block-wise FP8 operands, built here from the
+// projections the loader left in the checkpoint (`Fp8BlockWeight::packed_file`;
+// LoadQwen3_5Dense decides it) and streamed from the files in one pass. Before,
+// each projection was copied to the host at load (Qwen3.8-27B-FP8: 25 GiB, kept
+// for the life of the process) and uploaded by the first request.
+//
+// The operands are the ones the forward reads, chosen by the forward's own
+// predicates: q|k|v merged when the fused attention preamble consumes the
+// packed output (ProjectFullAttnQkv's `packed_consumers`; its eager and paged
+// callers both reduce to the preamble switch, RoPE and the op), the GDN
+// [qkv;z] merged under UseMergedBlockFp8GdnQkvz, gate|up always merged, the
+// rest one per projection. An operand built for an arm the forward does not
+// take only costs its device bytes, and one it takes that was not built here
+// is read from its file on first use (reported under VT_LOAD_STATS); neither
+// changes a result.
+//
+// Inert when nothing was left in a file, so a load with a host copy
+// (VT_DENSE_FP8_BLOCK_STREAM=0, a CPU queue) keeps its lazy first-use upload.
+void Qwen3_5DenseModel::PrepareDenseFp8BlockResident(
+    const Qwen3_5DenseWeights& weights, const HfConfig& config,
+    vt::Queue& queue) {
+  const auto in_file = [](const Fp8BlockWeight& w) {
+    return !w.Empty() && w.packed_file != nullptr && !w.d_packed;
+  };
+  bool any = false;
+  for (const Qwen3_5DenseLayerWeights& layer : weights.layers) {
+    const bool layer_any =
+        layer.is_linear_attention
+            ? in_file(layer.gdn.in_proj_qkv_fp8_block) ||
+                  in_file(layer.gdn.in_proj_z_fp8_block) ||
+                  in_file(layer.gdn.out_proj_fp8_block)
+            : in_file(layer.attn.q_proj_fp8_block) ||
+                  in_file(layer.attn.k_proj_fp8_block) ||
+                  in_file(layer.attn.v_proj_fp8_block) ||
+                  in_file(layer.attn.o_proj_fp8_block);
+    if (layer_any || in_file(layer.mlp.gate_proj_fp8_block) ||
+        in_file(layer.mlp.up_proj_fp8_block) ||
+        in_file(layer.mlp.down_proj_fp8_block)) {
+      any = true;
+      break;
+    }
+  }
+  if (!any) return;
+
+  const auto t0 = std::chrono::steady_clock::now();
+  const vt::DeviceType device = queue.device.type;
+  Dev d{vt::GetBackend(device), queue};
+  const bool qkv_merged = FuseAttnPreambleOn(/*fp4_attn=*/false) &&
+                          config.rotary_dim > 0 &&
+                          vt::OpRegistered(vt::OpId::kAttnQkNormRopeGate, device);
+  const DType indt = GdnInDType();
+  const DType outdt = GdnOutDType();
+  const auto single = [&d](const Fp8BlockWeight& w) {
+    if (w.Empty()) return;
+    (void)dense_fp8_block::ResidentFp8BlockPacked(d, w);
+    (void)dense_fp8_block::ResidentFp8BlockScale(d, w);
+  };
+  std::vector<DeviceStreamPiece> pieces;
+  {
+    dense_fp8_block::Fp8BlockFileFillScope scope(&pieces);
+    for (const Qwen3_5DenseLayerWeights& layer : weights.layers) {
+      if (layer.is_linear_attention) {
+        const GdnLayerWeights& g = layer.gdn;
+        if (!g.in_proj_qkv_fp8_block.Empty()) {
+          if (UseMergedBlockFp8GdnQkvz(d, g, indt, outdt)) {
+            const dense_fp8_block::Fp8BlockShard shards[2] = {
+                {&g.in_proj_qkv_fp8_block, "in_proj_qkv"},
+                {&g.in_proj_z_fp8_block, "in_proj_z"}};
+            (void)dense_fp8_block::ResidentFp8BlockMerged(
+                d, vt::kFp8BlockGdnQkvz, "in_proj_qkvz", shards, 2,
+                g.in_proj_qkvz_fp8_block_merged);
+          } else {
+            single(g.in_proj_qkv_fp8_block);
+            single(g.in_proj_z_fp8_block);
+          }
+        }
+        single(g.out_proj_fp8_block);
+      } else {
+        const FullAttnLayerWeights& a = layer.attn;
+        if (!a.q_proj_fp8_block.Empty() && qkv_merged) {
+          const dense_fp8_block::Fp8BlockShard shards[3] = {
+              {&a.q_proj_fp8_block, "q_proj"},
+              {&a.k_proj_fp8_block, "k_proj"},
+              {&a.v_proj_fp8_block, "v_proj"}};
+          (void)dense_fp8_block::ResidentFp8BlockMerged(
+              d, vt::kFp8BlockQkv, "qkv_proj", shards, 3, a.qkv_fp8_block_merged);
+        } else {
+          single(a.q_proj_fp8_block);
+          single(a.k_proj_fp8_block);
+          single(a.v_proj_fp8_block);
+        }
+        single(a.o_proj_fp8_block);
+      }
+      const DenseMlpWeights& m = layer.mlp;
+      if (!m.gate_proj_fp8_block.Empty()) {
+        const dense_fp8_block::Fp8BlockShard shards[2] = {
+            {&m.gate_proj_fp8_block, "gate_proj"},
+            {&m.up_proj_fp8_block, "up_proj"}};
+        (void)dense_fp8_block::ResidentFp8BlockMerged(
+            d, vt::kFp8BlockGateUpSwiGLU, "gate_up_proj", shards, 2,
+            m.gate_up_fp8_block_merged);
+      }
+      single(m.down_proj_fp8_block);
+    }
+  }
+  const DeviceStreamStats st =
+      StreamFileRangesToDevice(d.b, d.q, std::move(pieces), DeviceStreamOptionsFromEnv());
+  d.b.Synchronize(d.q);
+  load_stats::AddDeviceUpload(st.piece_bytes);
+  const char* stats = std::getenv("VT_LOAD_STATS");
+  if (stats != nullptr && stats[0] != '0') {
+    const double gib = 1024.0 * 1024.0 * 1024.0;
+    const double total_s =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr,
+                 "[vt load] dense-fp8-stream %8.3f s  %.3f GiB to device in %zu reads "
+                 "(%.3f GiB read, %.3f s, %.2f GiB/s)\n",
+                 total_s, static_cast<double>(st.piece_bytes) / gib, st.reads,
+                 static_cast<double>(st.read_bytes) / gib, st.seconds,
+                 st.seconds > 0.0 ? static_cast<double>(st.read_bytes) / gib / st.seconds
+                                  : 0.0);
+  }
 }
 
 void Qwen3_5DenseModel::PrepareBf16Resident(

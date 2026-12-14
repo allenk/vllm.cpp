@@ -302,11 +302,15 @@ Qwen3_5DenseLayerWeights LoadQwen3_5DenseLayer(
 // that row. The two seams above default to it; the production loader passes the
 // value it read, because a dtype probe alone cannot detect a config/tensor
 // DISAGREEMENT and that is where a silent wrong-scale bug lives.
+//
+// `fp8_block_from_file`: the block-wise FP8 projections keep no host copy and
+// carry their checkpoint file instead (`Fp8BlockWeight::packed_file`), for a
+// device that holds them; `LoadQwen3_5Dense` decides it once for the model.
 Qwen3_5DenseLayerWeights LoadQwen3_5DenseLayer(
     const TensorResolver& get, const std::function<bool(const std::string&)>& has,
     const std::string& layer_type, int64_t layer_idx,
     const std::string& backbone_prefix,
-    const Fp8BlockQuantConfig& block);
+    const Fp8BlockQuantConfig& block, bool fp8_block_from_file = false);
 
 Qwen3_5DenseLayerWeights LoadQwen3_5DenseLayer(
     const TensorResolver& get, const std::function<bool(const std::string&)>& has,
@@ -367,6 +371,15 @@ class Qwen3_5DenseModel {
   // merge is not selected — the split path then never pays for the operand.
   static void PrepareGdnFp8Resident(const Qwen3_5DenseWeights& weights,
                                     const HfConfig& config, vt::Queue& queue);
+
+  // Build the device operands of every block-wise FP8 projection the
+  // loader left in the checkpoint (`Fp8BlockWeight::packed_file`) and stream
+  // them from the files in one pass, at model prepare. The operands are the
+  // ones the forward reads (merged where it merges). No-op when no projection
+  // was left in a file.
+  static void PrepareDenseFp8BlockResident(const Qwen3_5DenseWeights& weights,
+                                           const HfConfig& config,
+                                           vt::Queue& queue);
 
   // Batched PAGED dense forward — the 27B analogue of Qwen3_5Model::Forward.
   // Same signature/structure (paged KV cache for the full-attn layers, batched

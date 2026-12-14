@@ -820,6 +820,13 @@ struct Fp8BlockWeight {
   // other quantized weight uses; owed and unpopulated at this merge commit.
   mutable std::shared_ptr<void> d_packed;
   mutable std::shared_ptr<void> d_scale;
+
+  // Where `packed`'s bytes are in the checkpoint, when the loader left them
+  // there instead of copying them (`dense_loaders::LoadFp8BlockFromFile`):
+  // `packed` then has its shape and no host bytes, and the device copy is read
+  // from this file. Null on a weight whose bytes are on the host.
+  std::shared_ptr<const detail::ReadOnlyFileMapping> packed_file;
+  uint64_t packed_file_offset = 0;
 };
 
 // The N-concatenated device operand of a MERGED block-wise FP8 group —
@@ -1165,7 +1172,7 @@ struct Qwen3_5MoeWeights {
   mutable std::function<void(int64_t /*layer*/, MoeBlockWeights& /*moe*/)>
       load_layer_experts;
 
-  // The block-FP8 routed experts' file-to-device stream (T-65). Set beside
+  // The block-FP8 routed experts' file-to-device stream. Set beside
   // `load_layer_experts`, and only when the checkpoint's experts are per-expert
   // block FP8 (`Qwen/Qwen3.6-35B-A3B-FP8`). Fills one layer's expert vectors
   // with everything but the packed weight bytes (geometry and f32 scale grids,
