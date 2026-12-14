@@ -1519,6 +1519,12 @@ Qwen3_5MoeLayerWeights LoadQwen3_5MoeLayer(
 // When null the experts are loaded EAGERLY (the mmap'd shards may then be
 // released as soon as this returns) — used by GGUF/synthetic/borrowed paths and
 // any caller that will drop the shards before Prepare.
+//
+// With an owner, the block-wise FP8 projections of the attention, GDN and
+// shared-expert towers are not copied either: each keeps its checkpoint file
+// (`Fp8BlockWeight::packed_file`, which also keeps that file mapped), and
+// PrepareMarlinResident streams them to the device. VT_DENSE_FP8_BLOCK_STREAM=0
+// or VT_RELEASE_HOST_WEIGHTS=0 copies them here instead.
 Qwen3_5MoeWeights LoadQwen3_5Moe(
     const std::vector<SafetensorsFile>& shards, const HfConfig& config,
     std::shared_ptr<const std::vector<SafetensorsFile>> shards_owner = nullptr);

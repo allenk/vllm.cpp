@@ -845,8 +845,24 @@ void RequireFp8BlockGeometry(const Qwen3_5MoeTowerDtypes& tower,
                "this load (quantization_config.weight_block_size)");
 }
 
+// A block-wise FP8 projection of the attention, GDN or shared-expert tower:
+// copied to the host, or, with `from_file`, left in the checkpoint for the
+// model prepare to stream to the device (see LoadQwen3_5Moe).
+Fp8BlockWeight LoadTowerFp8Block(const TensorResolver& get,
+                                 const std::string& proj,
+                                 const Qwen3_5MoeTowerDtypes& tower,
+                                 bool from_file) {
+  RequireFp8BlockGeometry(tower, proj);
+  return from_file
+             ? dense_loaders::LoadFp8BlockFromFile(get, proj, tower.fp8_block_n,
+                                                   tower.fp8_block_k)
+             : dense_loaders::LoadFp8BlockRaw(get, proj, tower.fp8_block_n,
+                                              tower.fp8_block_k);
+}
+
 GdnLayerWeights LoadGdn(const TensorResolver& get, const std::string& base,
-                        const Qwen3_5MoeTowerDtypes& tower) {
+                        const Qwen3_5MoeTowerDtypes& tower,
+                        bool fp8_block_from_file) {
   const MoeProjDtype in_dtype = tower.gdn;
   const std::string la = base + "linear_attn.";
   GdnLayerWeights g;
@@ -856,13 +872,12 @@ GdnLayerWeights LoadGdn(const TensorResolver& get, const std::string& base,
   // dense model (`MatmulFp8BlockScaledD`, first and exclusive). No dequant and
   // no transpose, as on the dense arm.
   if (in_dtype == MoeProjDtype::kFp8Block) {
-    RequireFp8BlockGeometry(tower, la + "in_proj_qkv");
-    g.in_proj_qkv_fp8_block = dense_loaders::LoadFp8BlockRaw(
-        get, la + "in_proj_qkv", tower.fp8_block_n, tower.fp8_block_k);
-    g.in_proj_z_fp8_block = dense_loaders::LoadFp8BlockRaw(
-        get, la + "in_proj_z", tower.fp8_block_n, tower.fp8_block_k);
-    g.out_proj_fp8_block = dense_loaders::LoadFp8BlockRaw(
-        get, la + "out_proj", tower.fp8_block_n, tower.fp8_block_k);
+    g.in_proj_qkv_fp8_block = LoadTowerFp8Block(get, la + "in_proj_qkv", tower,
+                                                fp8_block_from_file);
+    g.in_proj_z_fp8_block =
+        LoadTowerFp8Block(get, la + "in_proj_z", tower, fp8_block_from_file);
+    g.out_proj_fp8_block =
+        LoadTowerFp8Block(get, la + "out_proj", tower, fp8_block_from_file);
   } else if (in_dtype == MoeProjDtype::kBf16) {
     // THE BF16 GDN TOWER (issue #864) -- what `Qwen/Qwen3.6-35B-A3B` and
     // `Qwen/Qwen3.8-2.4T-A95B` actually ship, both of which carry ZERO
@@ -921,7 +936,8 @@ GdnLayerWeights LoadGdn(const TensorResolver& get, const std::string& base,
 
 FullAttnLayerWeights LoadAttn(const TensorResolver& get,
                               const std::string& base,
-                              const Qwen3_5MoeTowerDtypes& tower) {
+                              const Qwen3_5MoeTowerDtypes& tower,
+                              bool fp8_block_from_file) {
   const MoeProjDtype in_dtype = tower.attn;
   const std::string sa = base + "self_attn.";
   FullAttnLayerWeights a;
@@ -933,15 +949,14 @@ FullAttnLayerWeights LoadAttn(const TensorResolver& get,
   // fields the fp8-dequant arm fills (`qwen3_5_weights.h:347-350`), which the
   // GGUF and synthetic loaders already populate and the forward already reads.
   if (in_dtype == MoeProjDtype::kFp8Block) {
-    RequireFp8BlockGeometry(tower, sa + "q_proj");
-    a.q_proj_fp8_block = dense_loaders::LoadFp8BlockRaw(
-        get, sa + "q_proj", tower.fp8_block_n, tower.fp8_block_k);
-    a.k_proj_fp8_block = dense_loaders::LoadFp8BlockRaw(
-        get, sa + "k_proj", tower.fp8_block_n, tower.fp8_block_k);
-    a.v_proj_fp8_block = dense_loaders::LoadFp8BlockRaw(
-        get, sa + "v_proj", tower.fp8_block_n, tower.fp8_block_k);
-    a.o_proj_fp8_block = dense_loaders::LoadFp8BlockRaw(
-        get, sa + "o_proj", tower.fp8_block_n, tower.fp8_block_k);
+    a.q_proj_fp8_block =
+        LoadTowerFp8Block(get, sa + "q_proj", tower, fp8_block_from_file);
+    a.k_proj_fp8_block =
+        LoadTowerFp8Block(get, sa + "k_proj", tower, fp8_block_from_file);
+    a.v_proj_fp8_block =
+        LoadTowerFp8Block(get, sa + "v_proj", tower, fp8_block_from_file);
+    a.o_proj_fp8_block =
+        LoadTowerFp8Block(get, sa + "o_proj", tower, fp8_block_from_file);
   } else if (in_dtype == MoeProjDtype::kBf16) {
     a.q_proj = LoadBf16Transposed(get, sa + "q_proj.weight");
     a.k_proj = LoadBf16Transposed(get, sa + "k_proj.weight");
@@ -1240,7 +1255,8 @@ void LoadRoutedExpertsInto(const TensorResolver& get, const std::string& mlp,
 MoeBlockWeights LoadMoe(const TensorResolver& get, const std::string& base,
                         int64_t num_experts, bool with_experts,
                         MoeExpertLayout layout, int64_t hidden,
-                        const Qwen3_5MoeTowerDtypes& tower) {
+                        const Qwen3_5MoeTowerDtypes& tower,
+                        bool fp8_block_from_file) {
   const MoeProjDtype shared_dtype = tower.shared_expert;
   const std::string mlp = base + "mlp.";
   MoeBlockWeights m;
@@ -1265,13 +1281,12 @@ MoeBlockWeights LoadMoe(const TensorResolver& get, const std::string& base,
   // fields the GGUF and synthetic arms fill, so `MoeBlock`'s bf16 branch reads
   // it unchanged. Exactly one of the bf16 and fp4 sets is populated.
   if (shared_dtype == MoeProjDtype::kFp8Block) {
-    RequireFp8BlockGeometry(tower, se + "gate_proj");
-    m.shared_gate_proj_fp8_block = dense_loaders::LoadFp8BlockRaw(
-        get, se + "gate_proj", tower.fp8_block_n, tower.fp8_block_k);
-    m.shared_up_proj_fp8_block = dense_loaders::LoadFp8BlockRaw(
-        get, se + "up_proj", tower.fp8_block_n, tower.fp8_block_k);
-    m.shared_down_proj_fp8_block = dense_loaders::LoadFp8BlockRaw(
-        get, se + "down_proj", tower.fp8_block_n, tower.fp8_block_k);
+    m.shared_gate_proj_fp8_block =
+        LoadTowerFp8Block(get, se + "gate_proj", tower, fp8_block_from_file);
+    m.shared_up_proj_fp8_block =
+        LoadTowerFp8Block(get, se + "up_proj", tower, fp8_block_from_file);
+    m.shared_down_proj_fp8_block =
+        LoadTowerFp8Block(get, se + "down_proj", tower, fp8_block_from_file);
   } else if (shared_dtype == MoeProjDtype::kBf16) {
     m.shared_gate_proj = LoadBf16Transposed(get, se + "gate_proj.weight");
     m.shared_up_proj = LoadBf16Transposed(get, se + "up_proj.weight");
@@ -1292,7 +1307,8 @@ Qwen3_5MoeLayerWeights LoadLayerImpl(const TensorResolver& get,
                                      bool with_experts,
                                      const std::string& backbone_prefix,
                                      MoeExpertLayout layout, int64_t hidden,
-                                     const Qwen3_5MoeTowerDtypes& tower) {
+                                     const Qwen3_5MoeTowerDtypes& tower,
+                                     bool fp8_block_from_file = false) {
   const std::string base =
       backbone_prefix + "layers." + std::to_string(layer_idx) + ".";
   Qwen3_5MoeLayerWeights layer;
@@ -1301,15 +1317,15 @@ Qwen3_5MoeLayerWeights LoadLayerImpl(const TensorResolver& get,
       LoadBf16Direct(get, base + "post_attention_layernorm.weight");
   if (layer_type == "linear_attention") {
     layer.is_linear_attention = true;
-    layer.gdn = LoadGdn(get, base, tower);
+    layer.gdn = LoadGdn(get, base, tower, fp8_block_from_file);
   } else if (layer_type == "full_attention") {
     layer.is_linear_attention = false;
-    layer.attn = LoadAttn(get, base, tower);
+    layer.attn = LoadAttn(get, base, tower, fp8_block_from_file);
   } else {
     VT_CHECK(false, "qwen3_5 weights: unknown layer_type " + layer_type);
   }
   layer.moe = LoadMoe(get, base, num_experts, with_experts, layout, hidden,
-                      tower);
+                      tower, fp8_block_from_file);
   return layer;
 }
 
@@ -2043,6 +2059,20 @@ Qwen3_5MoeWeights LoadQwen3_5Moe(
   // lever). Without an owner the shards may be released right after this returns,
   // so the experts must be loaded eagerly (GGUF/synthetic/borrowed paths).
   const bool defer_experts = shards_owner != nullptr;
+  // On the same path, the block-wise FP8 projections of the attention, GDN and
+  // shared-expert towers stay in the checkpoint as well: each weight records
+  // its file, and Qwen3_5Model::PrepareMarlinResident streams the device
+  // operands the forward reads. The block-wise FP8 forward reads its weights
+  // only through those operands, whose builders read a weight without host
+  // bytes from its file on any backend, so no route needs a host copy. Before,
+  // each projection was copied here and kept for the life of the process.
+  // VT_DENSE_FP8_BLOCK_STREAM=0 or VT_RELEASE_HOST_WEIGHTS=0 keeps the copy.
+  const bool fp8_block_from_file = defer_experts && [] {
+    const char* stream = std::getenv("VT_DENSE_FP8_BLOCK_STREAM");
+    const char* release = std::getenv("VT_RELEASE_HOST_WEIGHTS");
+    return !(stream != nullptr && stream[0] == '0') &&
+           !(release != nullptr && release[0] == '0');
+  }();
 
   Qwen3_5MoeWeights w;
   w.embed_tokens = LoadBf16Direct(get, backbone + "embed_tokens.weight");
@@ -2063,7 +2093,8 @@ Qwen3_5MoeWeights LoadQwen3_5Moe(
                                      config.layer_types[static_cast<size_t>(l)],
                                      l, config.num_experts,
                                      /*with_experts=*/!defer_experts, backbone,
-                                     expert_layout, config.hidden_size, tower));
+                                     expert_layout, config.hidden_size, tower,
+                                     fp8_block_from_file));
   }
 
   if (defer_experts) {

@@ -49,6 +49,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <set>
@@ -64,9 +65,11 @@
 #include "vllm/model_executor/layers/quantization/fp8_block_quant.h"
 #include "vllm/model_executor/model_loader/safetensors_reader.h"
 #include "vllm/model_executor/models/model_registry.h"
+#include "vllm/model_executor/models/qwen3_5.h"  // Qwen3_5Model::PrepareMarlinResident
 #include "vllm/model_executor/models/qwen3_5_dense.h"
 #include "vllm/model_executor/models/qwen3_5_weights.h"
 #include "vllm/transformers_utils/hf_config.h"
+#include "vt/backend.h"
 #include "vt/dtype.h"
 
 using vllm::HfConfig;
@@ -2107,6 +2110,116 @@ TEST_CASE("qwen3_8: a block-wise FP8 MoE index (the Qwen FP8 release) loads end 
       CHECK(w.lm_head_fp4.Empty());
       CHECK_FALSE(m.router_gate.Empty());
       CHECK_FALSE(m.shared_gate.Empty());
+    }
+  }
+}
+
+// The disk load hands the loader the shards' owner. Then the block-wise FP8
+// projections of the attention, GDN and shared-expert towers stay in the
+// checkpoint, and the prepare streams them into the operands the forward reads.
+// On the CPU backend those operands are host memory, so their bytes can be
+// compared with what the host-copying load (no owner) holds.
+TEST_CASE("qwen3_8: a block-wise FP8 MoE index loaded from disk streams its towers at prepare") {
+  for (const bool gdn_layer : {false, true}) {
+    CAPTURE(gdn_layer);
+    const std::vector<Spec> specs = Fp8BlockMoeSpecs("model.language_model.", gdn_layer);
+    const HfConfig config =
+        WithFp8Blocks(gdn_layer ? OneLayerGdnMoeConfig() : OneLayerMoeConfig());
+    const TempFile file(BuildSafetensors(specs), "fp8_block_owner");
+    auto owner = std::make_shared<std::vector<vllm::SafetensorsFile>>();
+    owner->push_back(vllm::SafetensorsFile::Open(file.path()));
+    const vllm::Qwen3_5MoeWeights w = vllm::LoadQwen3_5Moe(*owner, config, owner);
+    const vllm::Qwen3_5MoeWeights copied = LoadSpecs(specs, config, "fp8_block_copied");
+    REQUIRE(w.layers.size() == 1u);
+    REQUIRE(copied.layers.size() == 1u);
+    const vllm::Qwen3_5MoeLayerWeights& x = w.layers[0];
+    const vllm::Qwen3_5MoeLayerWeights& y = copied.layers[0];
+
+    struct Tower {
+      const vllm::Fp8BlockWeight* from_file;
+      const vllm::Fp8BlockWeight* copied;
+      const char* name;
+    };
+    std::vector<Tower> towers;
+    if (gdn_layer) {
+      towers = {{&x.gdn.in_proj_qkv_fp8_block, &y.gdn.in_proj_qkv_fp8_block, "in_proj_qkv"},
+                {&x.gdn.in_proj_z_fp8_block, &y.gdn.in_proj_z_fp8_block, "in_proj_z"},
+                {&x.gdn.out_proj_fp8_block, &y.gdn.out_proj_fp8_block, "out_proj"}};
+    } else {
+      towers = {{&x.attn.q_proj_fp8_block, &y.attn.q_proj_fp8_block, "q_proj"},
+                {&x.attn.k_proj_fp8_block, &y.attn.k_proj_fp8_block, "k_proj"},
+                {&x.attn.v_proj_fp8_block, &y.attn.v_proj_fp8_block, "v_proj"},
+                {&x.attn.o_proj_fp8_block, &y.attn.o_proj_fp8_block, "o_proj"}};
+    }
+    towers.push_back({&x.moe.shared_gate_proj_fp8_block, &y.moe.shared_gate_proj_fp8_block,
+                      "shared gate_proj"});
+    towers.push_back(
+        {&x.moe.shared_up_proj_fp8_block, &y.moe.shared_up_proj_fp8_block, "shared up_proj"});
+    towers.push_back({&x.moe.shared_down_proj_fp8_block, &y.moe.shared_down_proj_fp8_block,
+                      "shared down_proj"});
+    // Still a populated block weight to every dispatch, with no host copy, and
+    // the same geometry and scale grid as the copied load.
+    for (const Tower& t : towers) {
+      CAPTURE(t.name);
+      CHECK_FALSE(t.from_file->Empty());
+      CHECK_FALSE(t.from_file->packed.HasHostBytes());
+      CHECK(t.from_file->packed_file != nullptr);
+      REQUIRE(t.copied->packed.HasHostBytes());
+      CHECK(t.copied->packed_file == nullptr);
+      CHECK(t.from_file->n == t.copied->n);
+      CHECK(t.from_file->k == t.copied->k);
+      REQUIRE(t.from_file->scale.bytes.size() == t.copied->scale.bytes.size());
+      CHECK(std::memcmp(t.from_file->scale.bytes.data(), t.copied->scale.bytes.data(),
+                        t.copied->scale.bytes.size()) == 0);
+    }
+
+    vt::Queue queue = vt::GetBackend(vt::DeviceType::kCPU).CreateQueue();
+    vllm::Qwen3_5Model::PrepareMarlinResident(w, config, queue);
+
+    const auto host_bytes = [](std::initializer_list<const vllm::Fp8BlockWeight*> ws) {
+      std::vector<uint8_t> out;
+      for (const vllm::Fp8BlockWeight* p : ws) {
+        const auto* b = reinterpret_cast<const uint8_t*>(p->packed.bytes.data());
+        out.insert(out.end(), b, b + p->packed.bytes.size());
+      }
+      return out;
+    };
+    const auto device_is = [](const std::shared_ptr<void>& device,
+                              const std::vector<uint8_t>& want) {
+      return device != nullptr && std::memcmp(device.get(), want.data(), want.size()) == 0;
+    };
+    if (gdn_layer) {
+      const vllm::GdnLayerWeights& g = x.gdn;
+      const vllm::GdnLayerWeights& h = y.gdn;
+      // Exactly one in-projection arm was built.
+      if (g.in_proj_qkvz_fp8_block_merged.d_packed != nullptr) {
+        CHECK(g.in_proj_qkv_fp8_block.d_packed == nullptr);
+        CHECK(device_is(g.in_proj_qkvz_fp8_block_merged.d_packed,
+                        host_bytes({&h.in_proj_qkv_fp8_block, &h.in_proj_z_fp8_block})));
+      } else {
+        CHECK(device_is(g.in_proj_qkv_fp8_block.d_packed, host_bytes({&h.in_proj_qkv_fp8_block})));
+        CHECK(device_is(g.in_proj_z_fp8_block.d_packed, host_bytes({&h.in_proj_z_fp8_block})));
+      }
+      CHECK(device_is(g.out_proj_fp8_block.d_packed, host_bytes({&h.out_proj_fp8_block})));
+    } else {
+      const vllm::FullAttnLayerWeights& a = x.attn;
+      const vllm::FullAttnLayerWeights& h = y.attn;
+      if (a.qkv_fp8_block_merged.d_packed != nullptr) {
+        CHECK(a.q_proj_fp8_block.d_packed == nullptr);
+        CHECK(device_is(a.qkv_fp8_block_merged.d_packed,
+                        host_bytes({&h.q_proj_fp8_block, &h.k_proj_fp8_block, &h.v_proj_fp8_block})));
+      } else {
+        CHECK(device_is(a.q_proj_fp8_block.d_packed, host_bytes({&h.q_proj_fp8_block})));
+        CHECK(device_is(a.k_proj_fp8_block.d_packed, host_bytes({&h.k_proj_fp8_block})));
+        CHECK(device_is(a.v_proj_fp8_block.d_packed, host_bytes({&h.v_proj_fp8_block})));
+      }
+      CHECK(device_is(a.o_proj_fp8_block.d_packed, host_bytes({&h.o_proj_fp8_block})));
+    }
+    for (const Tower& t : {towers[towers.size() - 3], towers[towers.size() - 2],
+                           towers[towers.size() - 1]}) {
+      CAPTURE(t.name);
+      CHECK(device_is(t.from_file->d_packed, host_bytes({t.copied})));
+      CHECK(t.from_file->d_scale != nullptr);
     }
   }
 }

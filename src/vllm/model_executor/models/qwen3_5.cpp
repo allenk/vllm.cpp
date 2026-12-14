@@ -4266,8 +4266,9 @@ bool MergedGdnQkvzEnabled(Dev d) {
 }
 
 // Whether a block-wise FP8 GDN in-projection runs as the merged [qkv;z] GEMM.
-// Asked by ProjectGdnQkvz, and by Qwen3_5DenseModel::PrepareDenseFp8BlockResident
-// so that the prepare builds the operand the forward reads.
+// Asked by ProjectGdnQkvz, and by the prepares that stream the block-wise FP8
+// towers (BuildFp8BlockMixerOperands) so that they build the operand the
+// forward reads.
 bool UseMergedBlockFp8GdnQkvz(Dev d, const GdnLayerWeights& w, DType indt,
                               DType outdt) {
   return detail::ShouldUseMergedGdnQkvz(detail::GdnMergedQkvzEligibility{
@@ -9593,8 +9594,12 @@ static void StreamFp8BlockExperts(const Qwen3_5MoeWeights& weights,
   }
 }
 
+static void StreamMoeFp8BlockTowers(const Qwen3_5MoeWeights& weights,
+                                    const HfConfig& config, vt::Queue& queue);
+
 void Qwen3_5Model::PrepareMarlinResident(const Qwen3_5MoeWeights& weights,
                                          const HfConfig& config, vt::Queue& queue) {
+  StreamMoeFp8BlockTowers(weights, config, queue);
   StreamFp8BlockExperts(weights, config, queue);
   // Only the stream reads it; when the stream did not run, the routes below
   // materialize through `load_layer_experts`, and this closure's shard
@@ -9724,111 +9729,106 @@ void Qwen3_5DenseModel::PrepareGdnFp8Resident(
   if (built) d.b.Synchronize(d.q);
 }
 
-// The dense tower's block-wise FP8 operands, built here from the
-// projections the loader left in the checkpoint (`Fp8BlockWeight::packed_file`;
-// LoadQwen3_5Dense decides it) and streamed from the files in one pass. Before,
-// each projection was copied to the host at load (Qwen3.8-27B-FP8: 25 GiB, kept
-// for the life of the process) and uploaded by the first request.
+// The block-wise FP8 projections a loader left in the checkpoint
+// (`Fp8BlockWeight::packed_file`) are streamed here, at prepare time, into the
+// device operands the forward reads: the dense tower of a dense model
+// (Qwen3.8-27B-FP8; LoadQwen3_5Dense decides it) and the attention, GDN and
+// shared-expert towers of a MoE model (Qwen3.6-35B-A3B-FP8; LoadQwen3_5Moe).
+// Before, each projection was copied to the host at load (25 GiB on the 27B),
+// kept for the life of the process, and uploaded by the first request.
 //
-// The operands are the ones the forward reads, chosen by the forward's own
-// predicates: q|k|v merged when the fused attention preamble consumes the
-// packed output (ProjectFullAttnQkv's `packed_consumers`; its eager and paged
-// callers both reduce to the preamble switch, RoPE and the op), the GDN
-// [qkv;z] merged under UseMergedBlockFp8GdnQkvz, gate|up always merged, the
-// rest one per projection. An operand built for an arm the forward does not
-// take only costs its device bytes, and one it takes that was not built here
-// is read from its file on first use (reported under VT_LOAD_STATS); neither
-// changes a result.
+// The operands are chosen by the forward's own predicates: q|k|v merged when
+// the fused attention preamble consumes the packed output (ProjectFullAttnQkv's
+// `packed_consumers`; its eager and paged callers both reduce to the preamble
+// switch, RoPE and the op), the GDN [qkv;z] merged under
+// UseMergedBlockFp8GdnQkvz, the dense gate|up always merged, the rest (the
+// shared expert's three included) one per projection. An operand built for an
+// arm the forward does not take only costs its device bytes, and one it takes
+// that was not built here is read from its file on first use (reported under
+// VT_LOAD_STATS); neither changes a result.
 //
-// Inert when nothing was left in a file, so a load with a host copy
-// (VT_DENSE_FP8_BLOCK_STREAM=0, a CPU queue) keeps its lazy first-use upload.
-void Qwen3_5DenseModel::PrepareDenseFp8BlockResident(
-    const Qwen3_5DenseWeights& weights, const HfConfig& config,
-    vt::Queue& queue) {
-  const auto in_file = [](const Fp8BlockWeight& w) {
-    return !w.Empty() && w.packed_file != nullptr && !w.d_packed;
-  };
-  bool any = false;
-  for (const Qwen3_5DenseLayerWeights& layer : weights.layers) {
-    const bool layer_any =
-        layer.is_linear_attention
-            ? in_file(layer.gdn.in_proj_qkv_fp8_block) ||
-                  in_file(layer.gdn.in_proj_z_fp8_block) ||
-                  in_file(layer.gdn.out_proj_fp8_block)
-            : in_file(layer.attn.q_proj_fp8_block) ||
-                  in_file(layer.attn.k_proj_fp8_block) ||
-                  in_file(layer.attn.v_proj_fp8_block) ||
-                  in_file(layer.attn.o_proj_fp8_block);
-    if (layer_any || in_file(layer.mlp.gate_proj_fp8_block) ||
-        in_file(layer.mlp.up_proj_fp8_block) ||
-        in_file(layer.mlp.down_proj_fp8_block)) {
-      any = true;
-      break;
-    }
-  }
-  if (!any) return;
+// The builds run inside a fill scope, so they only allocate and record their
+// file ranges; StreamFp8BlockFileFills then reads every range in one pass.
+// Each prepare is inert when nothing was left in a file, so a load with a host
+// copy keeps its lazy first-use upload.
+static bool Fp8BlockInFile(const Fp8BlockWeight& w) {
+  return !w.Empty() && w.packed_file != nullptr && !w.d_packed;
+}
 
-  const auto t0 = std::chrono::steady_clock::now();
-  const vt::DeviceType device = queue.device.type;
-  Dev d{vt::GetBackend(device), queue};
-  const bool qkv_merged = FuseAttnPreambleOn(/*fp4_attn=*/false) &&
-                          config.rotary_dim > 0 &&
-                          vt::OpRegistered(vt::OpId::kAttnQkNormRopeGate, device);
-  const DType indt = GdnInDType();
-  const DType outdt = GdnOutDType();
-  const auto single = [&d](const Fp8BlockWeight& w) {
-    if (w.Empty()) return;
-    (void)dense_fp8_block::ResidentFp8BlockPacked(d, w);
-    (void)dense_fp8_block::ResidentFp8BlockScale(d, w);
-  };
-  std::vector<DeviceStreamPiece> pieces;
-  {
-    dense_fp8_block::Fp8BlockFileFillScope scope(&pieces);
-    for (const Qwen3_5DenseLayerWeights& layer : weights.layers) {
-      if (layer.is_linear_attention) {
-        const GdnLayerWeights& g = layer.gdn;
-        if (!g.in_proj_qkv_fp8_block.Empty()) {
-          if (UseMergedBlockFp8GdnQkvz(d, g, indt, outdt)) {
-            const dense_fp8_block::Fp8BlockShard shards[2] = {
-                {&g.in_proj_qkv_fp8_block, "in_proj_qkv"},
-                {&g.in_proj_z_fp8_block, "in_proj_z"}};
-            (void)dense_fp8_block::ResidentFp8BlockMerged(
-                d, vt::kFp8BlockGdnQkvz, "in_proj_qkvz", shards, 2,
-                g.in_proj_qkvz_fp8_block_merged);
-          } else {
-            single(g.in_proj_qkv_fp8_block);
-            single(g.in_proj_z_fp8_block);
-          }
-        }
-        single(g.out_proj_fp8_block);
-      } else {
-        const FullAttnLayerWeights& a = layer.attn;
-        if (!a.q_proj_fp8_block.Empty() && qkv_merged) {
-          const dense_fp8_block::Fp8BlockShard shards[3] = {
-              {&a.q_proj_fp8_block, "q_proj"},
-              {&a.k_proj_fp8_block, "k_proj"},
-              {&a.v_proj_fp8_block, "v_proj"}};
-          (void)dense_fp8_block::ResidentFp8BlockMerged(
-              d, vt::kFp8BlockQkv, "qkv_proj", shards, 3, a.qkv_fp8_block_merged);
-        } else {
-          single(a.q_proj_fp8_block);
-          single(a.k_proj_fp8_block);
-          single(a.v_proj_fp8_block);
-        }
-        single(a.o_proj_fp8_block);
-      }
-      const DenseMlpWeights& m = layer.mlp;
-      if (!m.gate_proj_fp8_block.Empty()) {
+static bool Fp8BlockMixerInFile(bool is_linear_attention, const GdnLayerWeights& g,
+                                const FullAttnLayerWeights& a) {
+  return is_linear_attention
+             ? Fp8BlockInFile(g.in_proj_qkv_fp8_block) ||
+                   Fp8BlockInFile(g.in_proj_z_fp8_block) ||
+                   Fp8BlockInFile(g.out_proj_fp8_block)
+             : Fp8BlockInFile(a.q_proj_fp8_block) ||
+                   Fp8BlockInFile(a.k_proj_fp8_block) ||
+                   Fp8BlockInFile(a.v_proj_fp8_block) ||
+                   Fp8BlockInFile(a.o_proj_fp8_block);
+}
+
+// The forward's operand choices that do not depend on a layer's weights.
+struct Fp8BlockMixerArms {
+  bool qkv_merged = false;
+  DType gdn_in = DType::kF32;
+  DType gdn_out = DType::kF32;
+};
+
+static Fp8BlockMixerArms PredictFp8BlockMixerArms(const HfConfig& config,
+                                                  vt::DeviceType device) {
+  Fp8BlockMixerArms arms;
+  arms.qkv_merged = FuseAttnPreambleOn(/*fp4_attn=*/false) && config.rotary_dim > 0 &&
+                    vt::OpRegistered(vt::OpId::kAttnQkNormRopeGate, device);
+  arms.gdn_in = GdnInDType();
+  arms.gdn_out = GdnOutDType();
+  return arms;
+}
+
+static void BuildFp8BlockSingle(Dev d, const Fp8BlockWeight& w) {
+  if (w.Empty()) return;
+  (void)dense_fp8_block::ResidentFp8BlockPacked(d, w);
+  (void)dense_fp8_block::ResidentFp8BlockScale(d, w);
+}
+
+static void BuildFp8BlockMixerOperands(Dev d, bool is_linear_attention,
+                                       const GdnLayerWeights& g,
+                                       const FullAttnLayerWeights& a,
+                                       const Fp8BlockMixerArms& arms) {
+  if (is_linear_attention) {
+    if (!g.in_proj_qkv_fp8_block.Empty()) {
+      if (UseMergedBlockFp8GdnQkvz(d, g, arms.gdn_in, arms.gdn_out)) {
         const dense_fp8_block::Fp8BlockShard shards[2] = {
-            {&m.gate_proj_fp8_block, "gate_proj"},
-            {&m.up_proj_fp8_block, "up_proj"}};
+            {&g.in_proj_qkv_fp8_block, "in_proj_qkv"},
+            {&g.in_proj_z_fp8_block, "in_proj_z"}};
         (void)dense_fp8_block::ResidentFp8BlockMerged(
-            d, vt::kFp8BlockGateUpSwiGLU, "gate_up_proj", shards, 2,
-            m.gate_up_fp8_block_merged);
+            d, vt::kFp8BlockGdnQkvz, "in_proj_qkvz", shards, 2,
+            g.in_proj_qkvz_fp8_block_merged);
+      } else {
+        BuildFp8BlockSingle(d, g.in_proj_qkv_fp8_block);
+        BuildFp8BlockSingle(d, g.in_proj_z_fp8_block);
       }
-      single(m.down_proj_fp8_block);
     }
+    BuildFp8BlockSingle(d, g.out_proj_fp8_block);
+    return;
   }
+  if (!a.q_proj_fp8_block.Empty() && arms.qkv_merged) {
+    const dense_fp8_block::Fp8BlockShard shards[3] = {
+        {&a.q_proj_fp8_block, "q_proj"},
+        {&a.k_proj_fp8_block, "k_proj"},
+        {&a.v_proj_fp8_block, "v_proj"}};
+    (void)dense_fp8_block::ResidentFp8BlockMerged(d, vt::kFp8BlockQkv, "qkv_proj", shards,
+                                                  3, a.qkv_fp8_block_merged);
+  } else {
+    BuildFp8BlockSingle(d, a.q_proj_fp8_block);
+    BuildFp8BlockSingle(d, a.k_proj_fp8_block);
+    BuildFp8BlockSingle(d, a.v_proj_fp8_block);
+  }
+  BuildFp8BlockSingle(d, a.o_proj_fp8_block);
+}
+
+// Reads every recorded range into its device buffer and waits for the copies.
+static void StreamFp8BlockFileFills(Dev d, std::vector<DeviceStreamPiece> pieces,
+                                    std::chrono::steady_clock::time_point t0) {
   const DeviceStreamStats st =
       StreamFileRangesToDevice(d.b, d.q, std::move(pieces), DeviceStreamOptionsFromEnv());
   d.b.Synchronize(d.q);
@@ -9846,6 +9846,79 @@ void Qwen3_5DenseModel::PrepareDenseFp8BlockResident(
                  st.seconds > 0.0 ? static_cast<double>(st.read_bytes) / gib / st.seconds
                                   : 0.0);
   }
+}
+
+void Qwen3_5DenseModel::PrepareDenseFp8BlockResident(
+    const Qwen3_5DenseWeights& weights, const HfConfig& config,
+    vt::Queue& queue) {
+  bool any = false;
+  for (const Qwen3_5DenseLayerWeights& layer : weights.layers) {
+    if (Fp8BlockMixerInFile(layer.is_linear_attention, layer.gdn, layer.attn) ||
+        Fp8BlockInFile(layer.mlp.gate_proj_fp8_block) ||
+        Fp8BlockInFile(layer.mlp.up_proj_fp8_block) ||
+        Fp8BlockInFile(layer.mlp.down_proj_fp8_block)) {
+      any = true;
+      break;
+    }
+  }
+  if (!any) return;
+
+  const auto t0 = std::chrono::steady_clock::now();
+  Dev d{vt::GetBackend(queue.device.type), queue};
+  const Fp8BlockMixerArms arms = PredictFp8BlockMixerArms(config, queue.device.type);
+  std::vector<DeviceStreamPiece> pieces;
+  {
+    dense_fp8_block::Fp8BlockFileFillScope scope(&pieces);
+    for (const Qwen3_5DenseLayerWeights& layer : weights.layers) {
+      BuildFp8BlockMixerOperands(d, layer.is_linear_attention, layer.gdn, layer.attn,
+                                 arms);
+      const DenseMlpWeights& m = layer.mlp;
+      if (!m.gate_proj_fp8_block.Empty()) {
+        const dense_fp8_block::Fp8BlockShard shards[2] = {
+            {&m.gate_proj_fp8_block, "gate_proj"},
+            {&m.up_proj_fp8_block, "up_proj"}};
+        (void)dense_fp8_block::ResidentFp8BlockMerged(
+            d, vt::kFp8BlockGateUpSwiGLU, "gate_up_proj", shards, 2,
+            m.gate_up_fp8_block_merged);
+      }
+      BuildFp8BlockSingle(d, m.down_proj_fp8_block);
+    }
+  }
+  StreamFp8BlockFileFills(d, std::move(pieces), t0);
+}
+
+// The MoE model's half of the above: its attention, GDN and shared-expert
+// towers. Both shared-expert arms (SharedExpertFp8BlockGrouped and the CUTLASS
+// one in SharedExpertUngated) read one operand per projection.
+static void StreamMoeFp8BlockTowers(const Qwen3_5MoeWeights& weights,
+                                    const HfConfig& config, vt::Queue& queue) {
+  bool any = false;
+  for (const Qwen3_5MoeLayerWeights& layer : weights.layers) {
+    if (Fp8BlockMixerInFile(layer.is_linear_attention, layer.gdn, layer.attn) ||
+        Fp8BlockInFile(layer.moe.shared_gate_proj_fp8_block) ||
+        Fp8BlockInFile(layer.moe.shared_up_proj_fp8_block) ||
+        Fp8BlockInFile(layer.moe.shared_down_proj_fp8_block)) {
+      any = true;
+      break;
+    }
+  }
+  if (!any) return;
+
+  const auto t0 = std::chrono::steady_clock::now();
+  Dev d{vt::GetBackend(queue.device.type), queue};
+  const Fp8BlockMixerArms arms = PredictFp8BlockMixerArms(config, queue.device.type);
+  std::vector<DeviceStreamPiece> pieces;
+  {
+    dense_fp8_block::Fp8BlockFileFillScope scope(&pieces);
+    for (const Qwen3_5MoeLayerWeights& layer : weights.layers) {
+      BuildFp8BlockMixerOperands(d, layer.is_linear_attention, layer.gdn, layer.attn,
+                                 arms);
+      BuildFp8BlockSingle(d, layer.moe.shared_gate_proj_fp8_block);
+      BuildFp8BlockSingle(d, layer.moe.shared_up_proj_fp8_block);
+      BuildFp8BlockSingle(d, layer.moe.shared_down_proj_fp8_block);
+    }
+  }
+  StreamFp8BlockFileFills(d, std::move(pieces), t0);
 }
 
 void Qwen3_5DenseModel::PrepareBf16Resident(
