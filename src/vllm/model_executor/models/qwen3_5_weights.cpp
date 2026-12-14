@@ -802,7 +802,12 @@ OwnedTensor LoadFp8Transposed(const TensorResolver& get,
 // (M2.2b). No dequant, no transpose: the bytes are kept in the on-disk
 // [N=out, K=in] orientation vt::MatmulNvfp4 reads directly. This is the
 // storage refactor that removes the ~40-min CPU dequant + ~70GB bf16 tensors.
-Nvfp4Weight LoadNvfp4Raw(const TensorResolver& get, const std::string& proj) {
+//
+// LoadNvfp4Meta is the checks and the scalars: it copies nothing and hands back
+// the two checkpoint tensors that hold the codes and the group scales.
+Nvfp4Weight LoadNvfp4Meta(const TensorResolver& get, const std::string& proj,
+                          const StTensor** packed_src,
+                          const StTensor** scale_src) {
   const StTensor& w = get(proj + ".weight");
   VT_CHECK(w.dtype == "U8",
            "qwen3_5 weights: expected U8 for " + proj + ".weight");
@@ -821,16 +826,46 @@ Nvfp4Weight LoadNvfp4Raw(const TensorResolver& get, const std::string& proj) {
   r.n = out_dim;
   r.k = in_dim;
   r.scale2 = ws2;
-  r.packed = MakeOwned(vt::DType::kI8, {out_dim, in_dim / 2});
-  VT_CHECK(w.nbytes == r.packed.bytes.size(),
+  VT_CHECK(w.nbytes == static_cast<size_t>(out_dim) * static_cast<size_t>(in_dim / 2),
            "qwen3_5 weights: packed byte-size mismatch for " + proj);
-  std::memcpy(r.packed.bytes.data(), w.data, w.nbytes);
-  MaybeReleaseSourcePages(w.data, w.nbytes);
-  r.scale = MakeOwned(vt::DType::kI8, {out_dim, in_dim / 16});
-  VT_CHECK(ws.nbytes == r.scale.bytes.size(),
+  VT_CHECK(ws.nbytes == static_cast<size_t>(out_dim) * static_cast<size_t>(in_dim / 16),
            "qwen3_5 weights: scale byte-size mismatch for " + proj);
-  std::memcpy(r.scale.bytes.data(), ws.data, ws.nbytes);
-  MaybeReleaseSourcePages(ws.data, ws.nbytes);
+  *packed_src = &w;
+  *scale_src = &ws;
+  return r;
+}
+
+Nvfp4Weight LoadNvfp4Raw(const TensorResolver& get, const std::string& proj) {
+  const StTensor* w = nullptr;
+  const StTensor* ws = nullptr;
+  Nvfp4Weight r = LoadNvfp4Meta(get, proj, &w, &ws);
+  r.packed = MakeOwned(vt::DType::kI8, {r.n, r.k / 2});
+  std::memcpy(r.packed.bytes.data(), w->data, w->nbytes);
+  MaybeReleaseSourcePages(w->data, w->nbytes);
+  r.scale = MakeOwned(vt::DType::kI8, {r.n, r.k / 16});
+  std::memcpy(r.scale.bytes.data(), ws->data, ws->nbytes);
+  MaybeReleaseSourcePages(ws->data, ws->nbytes);
+  return r;
+}
+
+// The routed-expert stream's arm of LoadNvfp4Raw: `packed` shape-only with no
+// host bytes, and `scale` a view of the mapped checkpoint (a copy when the
+// tensor has no mapping to borrow), which the Marlin build reads on the host
+// for its combined scale factor. The stream fills both device copies.
+Nvfp4Weight LoadNvfp4ForStream(const TensorResolver& get, const std::string& proj,
+                               const StTensor** packed_src,
+                               const StTensor** scale_src) {
+  Nvfp4Weight r = LoadNvfp4Meta(get, proj, packed_src, scale_src);
+  r.packed.dtype = vt::DType::kI8;
+  r.packed.rank = 2;
+  r.packed.shape[0] = r.n;
+  r.packed.shape[1] = r.k / 2;
+  r.packed.host_released = true;
+  const StTensor& ws = **scale_src;
+  if (!BorrowStTensorBytes(r.scale, ws, vt::DType::kI8, {r.n, r.k / 16})) {
+    r.scale = MakeOwned(vt::DType::kI8, {r.n, r.k / 16});
+    std::memcpy(r.scale.bytes.data(), ws.data, ws.nbytes);
+  }
   return r;
 }
 
@@ -1059,6 +1094,36 @@ std::vector<Qwen3_5MoeWeights::ExpertPackedSource> DescribeMoeExpertsFp8BlockInt
     out.push_back({&m.expert_gate_fp8_block[e], src[3 * e]});
     out.push_back({&m.expert_up_fp8_block[e], src[3 * e + 1]});
     out.push_back({&m.expert_down_fp8_block[e], src[3 * e + 2]});
+  }
+  return out;
+}
+
+// The stream arm of LoadMoeExpertsInto (per-expert NVFP4): the same tensors in
+// the same order under the same checks, each weight's codes and group scales
+// returned for a file-to-device copy.
+std::vector<Qwen3_5MoeWeights::Nvfp4ExpertSource> DescribeMoeExpertsNvfp4Into(
+    const TensorResolver& get, const std::string& mlp, int64_t num_experts,
+    MoeBlockWeights& m) {
+  const size_t n = static_cast<size_t>(num_experts);
+  m.expert_gate_fp4.reserve(n);
+  m.expert_up_fp4.reserve(n);
+  m.expert_down_fp4.reserve(n);
+  std::vector<const StTensor*> src(6 * n, nullptr);
+  for (size_t e = 0; e < n; ++e) {
+    const std::string ex = mlp + "experts." + std::to_string(e) + ".";
+    m.expert_gate_fp4.push_back(
+        LoadNvfp4ForStream(get, ex + "gate_proj", &src[6 * e], &src[6 * e + 1]));
+    m.expert_up_fp4.push_back(
+        LoadNvfp4ForStream(get, ex + "up_proj", &src[6 * e + 2], &src[6 * e + 3]));
+    m.expert_down_fp4.push_back(
+        LoadNvfp4ForStream(get, ex + "down_proj", &src[6 * e + 4], &src[6 * e + 5]));
+  }
+  std::vector<Qwen3_5MoeWeights::Nvfp4ExpertSource> out;
+  out.reserve(3 * n);
+  for (size_t e = 0; e < n; ++e) {
+    out.push_back({&m.expert_gate_fp4[e], src[6 * e], src[6 * e + 1]});
+    out.push_back({&m.expert_up_fp4[e], src[6 * e + 2], src[6 * e + 3]});
+    out.push_back({&m.expert_down_fp4[e], src[6 * e + 4], src[6 * e + 5]});
   }
   return out;
 }
@@ -2140,6 +2205,21 @@ Qwen3_5MoeWeights LoadQwen3_5Moe(
         const std::string mlp =
             backbone + "layers." + std::to_string(layer) + ".mlp.";
         return DescribeMoeExpertsFp8BlockInto(g, mlp, num_experts, tower, moe);
+      };
+    }
+    if (expert_layout == MoeExpertLayout::kPerExpertNvfp4) {
+      w.describe_layer_experts_nvfp4 = [where, shards_owner, num_experts,
+                                        backbone](int64_t layer, MoeBlockWeights& moe) {
+        const TensorResolver g =
+            [where](const std::string& name) -> const StTensor& {
+          auto it = where->find(name);
+          VT_CHECK(it != where->end(),
+                   "qwen3_5 weights: tensor not found: " + name);
+          return it->second->Get(name);
+        };
+        const std::string mlp =
+            backbone + "layers." + std::to_string(layer) + ".mlp.";
+        return DescribeMoeExpertsNvfp4Into(g, mlp, num_experts, moe);
       };
     }
   }

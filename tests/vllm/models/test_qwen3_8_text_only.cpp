@@ -45,6 +45,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -2299,6 +2300,155 @@ TEST_CASE("qwen3_8: a Marlin build of NVFP4 routed experts leaves no fp4 origina
   vllm::Qwen3_5Model::PrepareMarlinResident(w, config, queue);
   // The Marlin resident is what the forward reads; no handle may keep an fp4
   // original on the device beside it.
+  for (const auto* experts : {&moe.expert_gate_fp4, &moe.expert_up_fp4, &moe.expert_down_fp4}) {
+    for (const vllm::Nvfp4Weight& x : *experts) {
+      CHECK(x.d_packed == nullptr);
+      CHECK(x.d_scale == nullptr);
+      CHECK(x.packed.d_dev == nullptr);
+      CHECK(x.scale.d_dev == nullptr);
+    }
+  }
+  gpu.DestroyQueue(queue);
+}
+#endif  // VT_MARLIN_NVFP4
+
+namespace {
+
+vllm::Qwen3_5MoeWeights LoadOwned(const std::string& path, const HfConfig& config) {
+  auto owner = std::make_shared<std::vector<vllm::SafetensorsFile>>();
+  owner->push_back(vllm::SafetensorsFile::Open(path));
+  return vllm::LoadQwen3_5Moe(*owner, config, owner);
+}
+
+}  // namespace
+
+TEST_CASE("qwen3_8: an NVFP4 MoE index loaded from disk describes its routed experts for the stream") {
+  const std::vector<Spec> specs = MoeOneLayerSpecs("model.language_model.");
+  const HfConfig config = OneLayerMoeConfig();
+  const TempFile file(BuildSafetensors(specs), "nvfp4_describe");
+  vllm::Qwen3_5MoeWeights streamed = LoadOwned(file.path(), config);
+  vllm::Qwen3_5MoeWeights copied = LoadOwned(file.path(), config);
+  REQUIRE(static_cast<bool>(streamed.describe_layer_experts_nvfp4));
+  CHECK_FALSE(static_cast<bool>(streamed.describe_layer_experts));
+  REQUIRE(streamed.layers.size() == 1u);
+  REQUIRE(copied.layers.size() == 1u);
+
+  vllm::MoeBlockWeights& s = streamed.layers[0].moe;
+  vllm::MoeBlockWeights& c = copied.layers[0].moe;
+  const std::vector<vllm::Qwen3_5MoeWeights::Nvfp4ExpertSource> sources =
+      streamed.describe_layer_experts_nvfp4(0, s);
+  copied.load_layer_experts(0, c);
+  const auto experts = static_cast<size_t>(kMoeExperts);
+  REQUIRE(sources.size() == 3 * experts);
+  REQUIRE(s.expert_gate_fp4.size() == experts);
+  REQUIRE(c.expert_gate_fp4.size() == experts);
+  for (size_t e = 0; e < experts; ++e) {
+    CAPTURE(e);
+    const vllm::Nvfp4Weight* have[3] = {&s.expert_gate_fp4[e], &s.expert_up_fp4[e],
+                                        &s.expert_down_fp4[e]};
+    const vllm::Nvfp4Weight* want[3] = {&c.expert_gate_fp4[e], &c.expert_up_fp4[e],
+                                        &c.expert_down_fp4[e]};
+    for (size_t j = 0; j < 3; ++j) {
+      CAPTURE(j);
+      const vllm::Qwen3_5MoeWeights::Nvfp4ExpertSource& src = sources[3 * e + j];
+      // Gate, up, down of each expert in turn, pointing at the weights filled.
+      REQUIRE(src.weight == have[j]);
+      const vllm::Nvfp4Weight& w = *have[j];
+      const vllm::Nvfp4Weight& x = *want[j];
+      CHECK(w.n == x.n);
+      CHECK(w.k == x.k);
+      CHECK(w.scale2 == x.scale2);
+      // The codes stay in the file: no host bytes, still not an empty weight.
+      CHECK_FALSE(w.Empty());
+      CHECK_FALSE(w.packed.HasHostBytes());
+      CHECK(w.packed.rank == 2);
+      CHECK(w.packed.shape[0] == x.packed.shape[0]);
+      CHECK(w.packed.shape[1] == x.packed.shape[1]);
+      // The ranges the stream reads hold the bytes the copy copied.
+      REQUIRE(src.packed != nullptr);
+      REQUIRE(src.scale != nullptr);
+      CHECK(src.packed->mapping != nullptr);
+      CHECK(src.scale->mapping != nullptr);
+      REQUIRE(src.packed->nbytes == x.packed.bytes.size());
+      CHECK(std::memcmp(src.packed->data, x.packed.bytes.data(), src.packed->nbytes) == 0);
+      REQUIRE(src.scale->nbytes == x.scale.bytes.size());
+      CHECK(std::memcmp(src.scale->data, x.scale.bytes.data(), src.scale->nbytes) == 0);
+      // And the group scales the build reads on the host are the same bytes.
+      REQUIRE(w.scale.bytes.size() == x.scale.bytes.size());
+      CHECK(std::memcmp(w.scale.bytes.data(), x.scale.bytes.data(), x.scale.bytes.size()) == 0);
+    }
+  }
+
+  // A prepare that builds no Marlin resident (this CPU queue) copies the experts
+  // to the host as before and drops both closures with their shard keepalive.
+  vllm::Qwen3_5MoeWeights fresh = LoadOwned(file.path(), config);
+  vt::Queue queue = vt::GetBackend(vt::DeviceType::kCPU).CreateQueue();
+  vllm::Qwen3_5Model::PrepareMarlinResident(fresh, config, queue);
+  CHECK_FALSE(static_cast<bool>(fresh.load_layer_experts));
+  CHECK_FALSE(static_cast<bool>(fresh.describe_layer_experts_nvfp4));
+  REQUIRE(fresh.layers[0].moe.expert_gate_fp4.size() == experts);
+  CHECK(fresh.layers[0].moe.expert_gate_fp4[0].packed.HasHostBytes());
+}
+
+#ifdef VT_MARLIN_NVFP4
+TEST_CASE("qwen3_8: NVFP4 routed experts streamed from disk build the Marlin resident the host copy builds") {
+  try {
+    (void)vt::GetBackend(vt::DeviceType::kCUDA);
+  } catch (const std::runtime_error&) {
+    MESSAGE("no CUDA backend registered; skipping");
+    return;
+  }
+  const std::vector<Spec> specs = MarlinNvfp4MoeSpecs("model.language_model.");
+  const HfConfig config = MarlinNvfp4MoeConfig();
+  const TempFile file(BuildSafetensors(specs), "nvfp4_marlin_stream");
+  vllm::Qwen3_5MoeWeights streamed = LoadOwned(file.path(), config);
+  // Loaded without an owner, the experts are copied to the host at load, and
+  // the prepare uploads them tensor by tensor: the route the stream replaces.
+  vllm::Qwen3_5MoeWeights copied = LoadSpecs(specs, config, "nvfp4_marlin_copied");
+  REQUIRE(static_cast<bool>(streamed.describe_layer_experts_nvfp4));
+  REQUIRE_FALSE(static_cast<bool>(copied.load_layer_experts));
+  REQUIRE(copied.layers.size() == 1u);
+  REQUIRE(copied.layers[0].moe.expert_gate_fp4.size() == static_cast<size_t>(kMarlinExperts));
+  REQUIRE(copied.layers[0].moe.expert_gate_fp4[0].packed.HasHostBytes());
+
+  // Which route the prepare takes for the owned load.
+  int described = 0;
+  int materialized = 0;
+  const auto describe = streamed.describe_layer_experts_nvfp4;
+  streamed.describe_layer_experts_nvfp4 = [&described, describe](int64_t l,
+                                                                 vllm::MoeBlockWeights& m) {
+    ++described;
+    return describe(l, m);
+  };
+  const auto load = streamed.load_layer_experts;
+  streamed.load_layer_experts = [&materialized, load](int64_t l, vllm::MoeBlockWeights& m) {
+    ++materialized;
+    load(l, m);
+  };
+
+  vt::Backend& gpu = vt::GetBackend(vt::DeviceType::kCUDA);
+  vt::Queue queue = gpu.CreateQueue();
+  vllm::Qwen3_5Model::PrepareMarlinResident(streamed, config, queue);
+  vllm::Qwen3_5Model::PrepareMarlinResident(copied, config, queue);
+  const auto env_off = [](const char* name) {
+    const char* e = std::getenv(name);
+    return e != nullptr && e[0] == '0';
+  };
+  const bool stream_on =
+      !env_off("VT_MOE_NVFP4_EXPERT_STREAM") && !env_off("VT_MOE_HOST_FREE");
+  CHECK(described == (stream_on ? 1 : 0));
+  CHECK(materialized == (stream_on ? 0 : 1));
+
+  const uint64_t from_file =
+      vllm::Qwen3_5Model::MarlinResidentDigest(streamed.layers[0].moe, config, queue);
+  const uint64_t from_host =
+      vllm::Qwen3_5Model::MarlinResidentDigest(copied.layers[0].moe, config, queue);
+  CHECK(from_file != 0u);
+  CHECK(from_file == from_host);
+  // Nothing of the experts' codes is left on the host, and the layer's stream
+  // allocations went with the build's handles.
+  const vllm::MoeBlockWeights& moe = streamed.layers[0].moe;
+  CHECK_FALSE(moe.expert_gate_fp4[0].packed.HasHostBytes());
   for (const auto* experts : {&moe.expert_gate_fp4, &moe.expert_up_fp4, &moe.expert_down_fp4}) {
     for (const vllm::Nvfp4Weight& x : *experts) {
       CHECK(x.d_packed == nullptr);

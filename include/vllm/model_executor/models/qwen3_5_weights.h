@@ -1188,6 +1188,22 @@ struct Qwen3_5MoeWeights {
   mutable std::function<std::vector<ExpertPackedSource>(int64_t /*layer*/,
                                                         MoeBlockWeights& /*moe*/)>
       describe_layer_experts;
+
+  // The same for NVFP4 routed experts (`nvidia/Qwen3.6-35B-A3B-NVFP4`): set
+  // beside `load_layer_experts` when the experts are per-expert NVFP4. Fills one
+  // layer's expert vectors with the geometry and global scales, the packed
+  // codes shape-only and the group scales as a view of the mapped checkpoint
+  // (the Marlin build reads them on the host for its combined scale factor),
+  // and returns, per weight, the two checkpoint tensors to read to the device.
+  // Valid only while `load_layer_experts` is; reset together.
+  struct Nvfp4ExpertSource {
+    const Nvfp4Weight* weight = nullptr;
+    const StTensor* packed = nullptr;
+    const StTensor* scale = nullptr;
+  };
+  mutable std::function<std::vector<Nvfp4ExpertSource>(int64_t /*layer*/,
+                                                       MoeBlockWeights& /*moe*/)>
+      describe_layer_experts_nvfp4;
 };
 
 // Resolves a tensor name to its StTensor (across shards). Throws if absent.

@@ -300,6 +300,15 @@ class Qwen3_5Model {
   // opts out) on a CUDA queue.
   static void PrepareMarlinResident(const Qwen3_5MoeWeights& weights,
                                     const HfConfig& config, vt::Queue& queue);
+
+  // A 64-bit FNV-1a digest of one MoE block's NVFP4 Marlin resident (the routed
+  // experts' repacked weights, processed scales and global scales, read back
+  // from the device), or 0 when the block has none. Two builds of the same
+  // checkpoint must agree on it, whatever route brought the bytes to the
+  // device; VT_MARLIN_RESIDENT_DIGEST=1 prints it for the whole model at
+  // prepare. Always 0 in a build without VT_MARLIN_NVFP4.
+  static uint64_t MarlinResidentDigest(const MoeBlockWeights& moe,
+                                       const HfConfig& config, vt::Queue& queue);
 };
 
 // Decode-step CUDA-graph driver (M2.5 Phase 2, gate-#1 decode-launch unlock).

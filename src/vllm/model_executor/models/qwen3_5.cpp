@@ -9488,6 +9488,7 @@ static void MaterializeAllDeferredExperts(const Qwen3_5MoeWeights& weights) {
         const_cast<MoeBlockWeights&>(weights.layers[l].moe));
   }
   weights.load_layer_experts = nullptr;  // drop the shard keepalive
+  weights.describe_layer_experts_nvfp4 = nullptr;  // it shares that keepalive
 }
 
 // The block-FP8 routed experts go from the checkpoint files straight to
@@ -9602,6 +9603,164 @@ static void StreamFp8BlockExperts(const Qwen3_5MoeWeights& weights,
 static void StreamMoeFp8BlockTowers(const Qwen3_5MoeWeights& weights,
                                     const HfConfig& config, vt::Queue& queue);
 
+#ifdef VT_MARLIN_NVFP4
+// The NVFP4 routed experts go from the checkpoint files straight to device
+// memory, a few layers at a time, just before those layers' Marlin builds.
+// Until now each layer's experts were first copied to the host (LoadNvfp4Raw:
+// about 430 MiB a layer on Qwen3.6-35B-A3B-NVFP4, through 4 KiB mapping
+// faults on one thread), then uploaded with one allocation and one pageable
+// copy per tensor, 1536 of each a layer.
+//
+// Each layer's packed codes share one device allocation and its group scales
+// another; StreamFileRangesToDevice's reader threads fill both. The group
+// scales are also viewed in the mapping, for the combined scale factor the
+// build computes on the host. BuildMoeMarlinResident then finds both device
+// copies set, repacks from them and frees them, as it freed its own. A batch
+// stops once it reaches kNvfp4StreamBatchBytes: the runner allocates the KV
+// cache before this prepare, so the fp4 originals in flight come on top of the
+// process's peak, which the copy route kept to one layer's (about 430 MiB).
+//
+// Taken where the build releases the host bytes afterwards (the same policy
+// and VT_MOE_HOST_FREE), since nothing then reads them; elsewhere the layer's
+// experts are copied to the host as before. VT_MOE_NVFP4_EXPERT_STREAM=0 keeps
+// the copy for a same-binary A/B.
+static bool MoeNvfp4ExpertStreamTaken(vt::DeviceType device) {
+  static const bool on = [] {
+    const char* e = std::getenv("VT_MOE_NVFP4_EXPERT_STREAM");
+    return !(e != nullptr && e[0] == '0');
+  }();
+  static const bool host_free_on = [] {
+    const char* e = std::getenv("VT_MOE_HOST_FREE");
+    return !(e != nullptr && e[0] == '0');
+  }();
+  return on && vllm::platforms::ShouldReleaseHostWeights(
+                   vllm::platforms::GetPlatform(device).residency_policy(),
+                   /*marlin_committed=*/MarlinMoeEnabled(),
+                   /*host_free_env=*/host_free_on);
+}
+
+struct Nvfp4ExpertStreamTotals {
+  uint64_t piece_bytes = 0;
+  uint64_t read_bytes = 0;
+  size_t reads = 0;
+  double seconds = 0.0;
+  size_t batches = 0;
+};
+
+// Streams the routed experts of layers [first, end) and returns `end`: one
+// layer at least, more while the batch is under kNvfp4StreamBatchBytes.
+static size_t StreamNvfp4ExpertBatch(const Qwen3_5MoeWeights& weights,
+                                     size_t first, Dev d,
+                                     Nvfp4ExpertStreamTotals& totals) {
+  constexpr size_t kNvfp4StreamBatchBytes = size_t{1} << 30;
+  constexpr size_t kAlign = 256;
+  auto align = [](size_t n) { return (n + kAlign - 1) & ~(kAlign - 1); };
+  vt::Backend* bk = &d.b;
+  std::vector<DeviceStreamPiece> pieces;
+  size_t batch_bytes = 0;
+  size_t li = first;
+  for (; li < weights.layers.size(); ++li) {
+    if (li > first && batch_bytes >= kNvfp4StreamBatchBytes) break;
+    auto& moe = const_cast<MoeBlockWeights&>(weights.layers[li].moe);
+    const std::vector<Qwen3_5MoeWeights::Nvfp4ExpertSource> srcs =
+        weights.describe_layer_experts_nvfp4(static_cast<int64_t>(li), moe);
+    if (srcs.empty()) continue;
+    size_t packed_total = 0;
+    size_t scale_total = 0;
+    for (const auto& s : srcs) {
+      VT_CHECK(s.packed != nullptr && s.packed->mapping != nullptr &&
+                   s.scale != nullptr && s.scale->mapping != nullptr,
+               "routed-expert stream: layer " + std::to_string(li) +
+                   " has an NVFP4 weight with no checkpoint file to read it from");
+      packed_total += align(s.packed->nbytes);
+      scale_total += align(s.scale->nbytes);
+    }
+    auto* packed_base = static_cast<uint8_t*>(d.b.Alloc(packed_total));
+    const std::shared_ptr<void> packed_slab(packed_base, [bk](void* p) { bk->Free(p); });
+    auto* scale_base = static_cast<uint8_t*>(d.b.Alloc(scale_total));
+    const std::shared_ptr<void> scale_slab(scale_base, [bk](void* p) { bk->Free(p); });
+    size_t po = 0;
+    size_t so = 0;
+    for (const auto& s : srcs) {
+      const Nvfp4Weight& w = *s.weight;
+      // The aliasing owners keep the layer's allocations until the build
+      // resets the last weight's handles.
+      w.d_packed = std::shared_ptr<void>(packed_slab, packed_base + po);
+      pieces.push_back(DeviceStreamPiece{s.packed->mapping, s.packed->file_offset,
+                                         s.packed->nbytes, packed_base + po});
+      po += align(s.packed->nbytes);
+      w.d_scale = std::shared_ptr<void>(scale_slab, scale_base + so);
+      pieces.push_back(DeviceStreamPiece{s.scale->mapping, s.scale->file_offset,
+                                         s.scale->nbytes, scale_base + so});
+      so += align(s.scale->nbytes);
+    }
+    batch_bytes += packed_total + scale_total;
+  }
+  if (!pieces.empty()) {
+    const DeviceStreamStats st =
+        StreamFileRangesToDevice(d.b, d.q, std::move(pieces), DeviceStreamOptionsFromEnv());
+    load_stats::AddDeviceUpload(st.piece_bytes);
+    totals.piece_bytes += st.piece_bytes;
+    totals.read_bytes += st.read_bytes;
+    totals.reads += st.reads;
+    totals.seconds += st.seconds;
+    ++totals.batches;
+  }
+  return li;
+}
+
+// FNV-1a over one MoE block's Marlin resident, buffer by buffer in a fixed
+// order. The sizes are BuildMoeMarlinResident's.
+static uint64_t MoeMarlinResidentDigestImpl(Dev d, const MoeBlockWeights& moe,
+                                            const HfConfig& cfg) {
+  const MoeMarlinResident& mr = MoeMarlinResidentFor(&moe);
+  if (!mr.ready) return 0;
+  const size_t E = static_cast<size_t>(cfg.num_experts);
+  const size_t K = static_cast<size_t>(cfg.hidden_size);
+  const size_t N = static_cast<size_t>(cfg.moe_intermediate_size);
+  const size_t wg_b = (K / 16) * (N * 2) * 4;
+  const size_t wd_b = (N / 16) * (K * 2) * 4;
+  const size_t sg_b = (K / 16) * N;
+  const size_t sd_b = (N / 16) * K;
+  std::vector<std::pair<const void*, size_t>> bufs;
+  if (mr.fused_w13) {
+    bufs = {{mr.w_gu, E * 2 * wg_b}, {mr.s_gu, E * 2 * sg_b}, {mr.g_gu, E * sizeof(float)}};
+  } else {
+    bufs = {{mr.w_gate, E * wg_b},          {mr.w_up, E * wg_b},
+            {mr.s_gate, E * sg_b},          {mr.s_up, E * sg_b},
+            {mr.g_gate, E * sizeof(float)}, {mr.g_up, E * sizeof(float)}};
+  }
+  bufs.push_back({mr.w_down, E * wd_b});
+  bufs.push_back({mr.s_down, E * sd_b});
+  bufs.push_back({mr.g_down, E * sizeof(float)});
+  uint64_t h = 0xcbf29ce484222325ull;
+  std::vector<uint8_t> host;
+  for (const auto& [p, n] : bufs) {
+    host.resize(n);
+    d.b.Copy(d.q, host.data(), p, n);
+    d.b.Synchronize(d.q);
+    for (const uint8_t c : host) {
+      h ^= c;
+      h *= 0x100000001b3ull;
+    }
+  }
+  return h;
+}
+#endif  // VT_MARLIN_NVFP4
+
+uint64_t Qwen3_5Model::MarlinResidentDigest(const MoeBlockWeights& moe,
+                                            const HfConfig& config, vt::Queue& queue) {
+#ifdef VT_MARLIN_NVFP4
+  Dev d{vt::GetBackend(queue.device.type), queue};
+  return MoeMarlinResidentDigestImpl(d, moe, config);
+#else
+  (void)moe;
+  (void)config;
+  (void)queue;
+  return 0;
+#endif
+}
+
 void Qwen3_5Model::PrepareMarlinResident(const Qwen3_5MoeWeights& weights,
                                          const HfConfig& config, vt::Queue& queue) {
   StreamMoeFp8BlockTowers(weights, config, queue);
@@ -9636,13 +9795,24 @@ void Qwen3_5Model::PrepareMarlinResident(const Qwen3_5MoeWeights& weights,
   // coexist on the host, dropping whole-window peak host residency from all N
   // layers toward one. Byte-identical device residents: the source bytes and the
   // per-layer build order are unchanged — only the host-copy lifetime differs.
+  // With the NVFP4 expert stream the host copy is skipped altogether: a batch
+  // of layers is streamed to the device when the loop reaches its first layer.
   const bool interleave = static_cast<bool>(weights.load_layer_experts);
+  const bool stream = interleave &&
+                      static_cast<bool>(weights.describe_layer_experts_nvfp4) &&
+                      MoeNvfp4ExpertStreamTaken(queue.device.type);
+  const auto t0 = std::chrono::steady_clock::now();
+  Nvfp4ExpertStreamTotals totals;
   Dev d{vt::GetBackend(queue.device.type), queue};
+  size_t streamed_end = 0;
   for (size_t li = 0; li < weights.layers.size(); ++li) {
     const MoeBlockWeights& moe = weights.layers[li].moe;
-    if (interleave)
+    if (stream) {
+      if (li == streamed_end) streamed_end = StreamNvfp4ExpertBatch(weights, li, d, totals);
+    } else if (interleave) {
       weights.load_layer_experts(static_cast<int64_t>(li),
                                  const_cast<MoeBlockWeights&>(moe));
+    }
     if (!moe.expert_gate_fp4.empty())
       BuildMoeMarlinResident(d, moe, config, MoeMarlinResidentFor(&moe));
     if (SharedGateUpFusedEligible(moe.shared_gate_proj_fp4, moe.shared_up_proj_fp4)) {
@@ -9664,10 +9834,40 @@ void Qwen3_5Model::PrepareMarlinResident(const Qwen3_5MoeWeights& weights,
   }
   if (!weights.lm_head_fp4.Empty())
     BuildMarlinDenseResident(d, weights.lm_head_fp4, MarlinDenseResidentFor(&weights.lm_head_fp4));
-  // Every layer materialized + built + freed; drop the closure (returns the
-  // mmap'd shards it kept alive) so nothing else can re-stream the experts.
+  // Every layer materialized + built + freed; drop the closures (they return
+  // the mmap'd shards they kept alive) so nothing else can re-stream the experts.
   weights.load_layer_experts = nullptr;
+  weights.describe_layer_experts_nvfp4 = nullptr;
   d.b.Synchronize(d.q);
+  const char* stats = std::getenv("VT_LOAD_STATS");
+  if (stats != nullptr && stats[0] != '0') {
+    const double gib = 1024.0 * 1024.0 * 1024.0;
+    std::fprintf(stderr, "[vt load] marlin-build    %8.3f s  %zu layers, experts %s\n",
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
+                 weights.layers.size(),
+                 stream ? "streamed" : (interleave ? "copied per layer" : "already on host"));
+    if (totals.batches > 0)
+      std::fprintf(stderr,
+                   "[vt load] nvfp4-expert-stream  %.3f GiB to device in %zu reads, %zu batches "
+                   "(%.3f GiB read, %.3f s, %.2f GiB/s)\n",
+                   static_cast<double>(totals.piece_bytes) / gib, totals.reads, totals.batches,
+                   static_cast<double>(totals.read_bytes) / gib, totals.seconds,
+                   totals.seconds > 0.0 ? static_cast<double>(totals.read_bytes) / gib / totals.seconds
+                                        : 0.0);
+  }
+  const char* digest = std::getenv("VT_MARLIN_RESIDENT_DIGEST");
+  if (digest != nullptr && digest[0] == '1') {
+    // Per-layer digests folded in layer order, so a difference anywhere shows.
+    uint64_t h = 0xcbf29ce484222325ull;
+    size_t built = 0;
+    for (const Qwen3_5MoeLayerWeights& layer : weights.layers) {
+      const uint64_t lh = MoeMarlinResidentDigestImpl(d, layer.moe, config);
+      built += lh != 0;
+      h = (h ^ lh) * 0x100000001b3ull;
+    }
+    std::fprintf(stderr, "[vt load] marlin-resident digest %016llx over %zu layers\n",
+                 static_cast<unsigned long long>(h), built);
+  }
 #else
   (void)config;
   (void)queue;
