@@ -9746,30 +9746,16 @@ static uint64_t MoeMarlinResidentDigestImpl(Dev d, const MoeBlockWeights& moe,
   }
   return h;
 }
-#endif  // VT_MARLIN_NVFP4
 
 uint64_t Qwen3_5Model::MarlinResidentDigest(const MoeBlockWeights& moe,
                                             const HfConfig& config, vt::Queue& queue) {
-#ifdef VT_MARLIN_NVFP4
   Dev d{vt::GetBackend(queue.device.type), queue};
   return MoeMarlinResidentDigestImpl(d, moe, config);
-#else
-  (void)moe;
-  (void)config;
-  (void)queue;
-  return 0;
-#endif
 }
 
-void Qwen3_5Model::PrepareMarlinResident(const Qwen3_5MoeWeights& weights,
-                                         const HfConfig& config, vt::Queue& queue) {
-  StreamMoeFp8BlockTowers(weights, config, queue);
-  StreamFp8BlockExperts(weights, config, queue);
-  // Only the stream reads it; when the stream did not run, the routes below
-  // materialize through `load_layer_experts`, and this closure's shard
-  // keepalive must not outlive that one's.
-  weights.describe_layer_experts = nullptr;
-#ifdef VT_MARLIN_NVFP4
+// Every layer's Marlin residents, after PrepareMarlinResident's FP8 streams.
+static void BuildMarlinResidents(const Qwen3_5MoeWeights& weights, const HfConfig& config,
+                                 vt::Queue& queue) {
   // POLICY vs KERNEL-PATH split (BACKEND-PLATFORM item 2): the per-layer load
   // interleave + host release runs when (a) the platform's residency POLICY frees
   // host weights after upload (release_host_weights_after_upload — read per-device
@@ -9868,12 +9854,29 @@ void Qwen3_5Model::PrepareMarlinResident(const Qwen3_5MoeWeights& weights,
     std::fprintf(stderr, "[vt load] marlin-resident digest %016llx over %zu layers\n",
                  static_cast<unsigned long long>(h), built);
   }
+}
 #else
-  (void)config;
-  (void)queue;
+uint64_t Qwen3_5Model::MarlinResidentDigest(const MoeBlockWeights&, const HfConfig&,
+                                            vt::Queue&) {
+  return 0;
+}
+
+static void BuildMarlinResidents(const Qwen3_5MoeWeights& weights, const HfConfig&,
+                                 vt::Queue&) {
   // No Marlin build in this configuration — the forward reads host expert bytes.
   MaterializeAllDeferredExperts(weights);
-#endif
+}
+#endif  // VT_MARLIN_NVFP4
+
+void Qwen3_5Model::PrepareMarlinResident(const Qwen3_5MoeWeights& weights,
+                                         const HfConfig& config, vt::Queue& queue) {
+  StreamMoeFp8BlockTowers(weights, config, queue);
+  StreamFp8BlockExperts(weights, config, queue);
+  // Only the stream reads it; when the stream did not run, BuildMarlinResidents
+  // materializes through `load_layer_experts`, and this closure's shard
+  // keepalive must not outlive that one's.
+  weights.describe_layer_experts = nullptr;
+  BuildMarlinResidents(weights, config, queue);
 }
 
 // PERF-27B-LMHEAD-FP4 (issue #213). Build whatever resident form of the PACKED
